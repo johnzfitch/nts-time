@@ -11,8 +11,10 @@
 
 mod clock;
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ntp_proto::{
@@ -108,28 +110,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Config, String> 
     let mut hosts = HashSet::new();
     let mut groups = HashSet::new();
     for (host, group) in &mut c.servers {
-        *host = host.strip_suffix('.').unwrap_or(host).to_string();
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            *host = ip.to_string();
-        } else if host.is_empty()
-            || host.len() > 253
-            || !host.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && label.as_bytes()[0].is_ascii_alphanumeric()
-                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
-            return Err(format!("invalid server hostname: {host:?}"));
-        }
-        if group.is_empty()
-            || !group
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
-        {
+        *host = normalize_host(host)?;
+        if !valid_group(group) {
             return Err(format!("invalid operator group: {group:?}"));
         }
         if !hosts.insert(host.clone()) {
@@ -141,6 +123,35 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Config, String> 
         return Err("--min-agree must be between 1 and the number of configured operators".into());
     }
     Ok(c)
+}
+
+/// Canonical form of a server name: no trailing dot, IP literals in their standard
+/// spelling, and otherwise a DNS name made of letter-digit-hyphen labels.
+fn normalize_host(host: &str) -> Result<String, String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    let valid_label = |label: &str| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    };
+    if host.is_empty() || host.len() > 253 || !host.split('.').all(valid_label) {
+        return Err(format!("invalid server hostname: {host:?}"));
+    }
+    Ok(host.to_string())
+}
+
+fn valid_group(group: &str) -> bool {
+    !group.is_empty()
+        && group
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
 }
 
 fn number<T: std::str::FromStr>(value: &str, flag: &str) -> Result<T, String> {
@@ -162,6 +173,14 @@ struct Sample {
     stratum: u8,
     root_delay: f64,
     root_dispersion: f64,
+}
+
+impl Sample {
+    /// Half-width λ of the error interval around `offset`: half the round trip, the server's
+    /// root distance, and a 2 ms floor for local jitter.
+    fn radius(&self) -> f64 {
+        self.delay / 2.0 + self.root_delay / 2.0 + self.root_dispersion + 0.002
+    }
 }
 
 #[derive(Serialize)]
@@ -316,12 +335,13 @@ async fn one_sample(
         })?;
         let n = match received {
             Ok(n) => n,
-            // Windows reports WSAEMSGSIZE instead of returning a truncated UDP datagram.
-            Err(e) if e.raw_os_error() == Some(10040) => {
-                last_rejection = Some("oversized datagram".into());
-                continue;
-            }
-            Err(e) => return Err(format!("recv: {e}")),
+            Err(e) => match datagram_error(&e) {
+                Some(what) => {
+                    last_rejection = Some(what.into());
+                    continue;
+                }
+                None => return Err(format!("recv: {e}")),
+            },
         };
         let t4 = SystemTime::now();
 
@@ -335,8 +355,18 @@ async fn one_sample(
         };
         // Requires our unique identifier inside the authenticated part and our origin timestamp.
         if !resp.valid_server_response(id, true) {
-            continue; // not a reply to this request; keep waiting until the deadline
+            // not a reply to this request; keep waiting until the deadline
+            last_rejection = Some("response does not match this request".into());
+            continue;
         }
+        // An NTS NAK is the one reply ntp-proto accepts without an authenticator, and the
+        // identifier and origin timestamp it echoes travel in clear in our request. Anyone who
+        // can see the request can forge one, so it must not end the wait (RFC 8915, 5.7).
+        if resp.is_kiss_ntsn() {
+            last_rejection = Some("unauthenticated NTS NAK".into());
+            continue;
+        }
+        // Every other kiss code only gets this far with a valid authenticator.
         if resp.is_kiss() {
             return Err(format!("kiss-o'-death {:?}", resp.reference_id()));
         }
@@ -367,8 +397,16 @@ async fn one_sample(
         if !(0.0..=2.0).contains(&delay) || t3_rel < t2_rel {
             return Err(format!("implausible timestamps (delay {delay:.6} s)"));
         }
+        // ntp-proto 1.9.0 parses both root fields as unsigned, so a negative value cannot
+        // arrive off the wire today; the selector must still never see one.
+        if root_delay < 0.0 || root_dispersion < 0.0 {
+            return Err("negative root delay or dispersion".into());
+        }
         if root_delay / 2.0 + root_dispersion > 1.0 {
             return Err("server root distance above 1 s".into());
+        }
+        if !offset.is_finite() {
+            return Err("non-finite offset".into());
         }
         return Ok(Sample {
             t1_unix_ns,
@@ -384,6 +422,18 @@ async fn one_sample(
     }
 }
 
+/// Receive errors that describe a single datagram or ICMP message, not a broken socket.
+/// Windows reports these on connected UDP sockets, and an attacker who cannot see the
+/// request can still provoke the ICMP ones, so none of them may end the wait for a reply.
+fn datagram_error(e: &std::io::Error) -> Option<&'static str> {
+    match e.raw_os_error() {
+        Some(10040) => Some("oversized datagram"), // WSAEMSGSIZE, instead of truncating
+        Some(10052) => Some("ICMP time exceeded"), // WSAENETRESET
+        Some(10054) => Some("ICMP port unreachable"), // WSAECONNRESET
+        _ => None,
+    }
+}
+
 #[derive(Serialize)]
 struct Selection {
     /// Hosts whose error intervals contain the agreed point.
@@ -393,43 +443,68 @@ struct Selection {
     reason: String,
 }
 
+/// One server's claim about the clock: the true offset lies in [low, high].
+struct Interval<'a> {
+    host: &'a str,
+    group: &'a str,
+    offset: f64,
+    low: f64,
+    high: f64,
+}
+
+impl<'a> Interval<'a> {
+    /// `None` unless the server has a sample whose interval is finite and not inverted.
+    /// Everything below relies on that: an end before its start, or a NaN, would otherwise
+    /// corrupt the sweep.
+    fn of(result: &'a ServerResult) -> Option<Self> {
+        let sample = result.best.as_ref()?;
+        let radius = sample.radius();
+        let (low, high) = (sample.offset - radius, sample.offset + radius);
+        let usable =
+            sample.offset.is_finite() && radius >= 0.0 && low.is_finite() && high.is_finite();
+        usable.then_some(Interval {
+            host: &result.host,
+            group: &result.group,
+            offset: sample.offset,
+            low,
+            high,
+        })
+    }
+}
+
 /// Marzullo-style intersection of [offset - λ, offset + λ] intervals,
 /// λ = delay/2 + root_delay/2 + root_dispersion + 2 ms floor for local jitter.
 fn select(results: &[ServerResult], min_agree: usize) -> Selection {
-    let good: Vec<(&str, &str, f64, f64)> = results
-        .iter()
-        .filter_map(|r| {
-            r.best.as_ref().map(|s| {
-                let lambda = s.delay / 2.0 + s.root_delay / 2.0 + s.root_dispersion + 0.002;
-                (r.host.as_str(), r.group.as_str(), s.offset, lambda)
-            })
-        })
-        .collect();
+    // A server that answered with an unusable interval still counts as a responder that
+    // agrees with nobody, so it can only make a majority harder to reach.
+    let responded = results.iter().filter(|r| r.best.is_some()).count();
+    let good: Vec<Interval> = results.iter().filter_map(Interval::of).collect();
     let mut edges = Vec::new();
-    for (index, &(_, _, o, l)) in good.iter().enumerate() {
-        edges.push((o - l, true, index));
-        edges.push((o + l, false, index));
+    for (index, interval) in good.iter().enumerate() {
+        edges.push((interval.low, true, index));
+        edges.push((interval.high, false, index));
     }
     // starts before ends at equal positions so touching intervals count as overlapping
     edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut active = BTreeSet::new();
-    let mut group_counts = HashMap::new();
+    let mut group_counts: HashMap<&str, usize> = HashMap::new();
     let mut best = (false, 0, 0);
     let mut chosen = BTreeSet::new();
     for &(_, start, index) in &edges {
-        let group = good[index].1;
+        let group = good[index].group;
         if start {
             active.insert(index);
-            *group_counts.entry(group).or_insert(0usize) += 1;
+            *group_counts.entry(group).or_insert(0) += 1;
         } else {
             active.remove(&index);
-            let count = group_counts.get_mut(group).unwrap();
-            *count -= 1;
-            if *count == 0 {
-                group_counts.remove(group);
+            if let Entry::Occupied(mut count) = group_counts.entry(group) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
             }
         }
-        let eligible = group_counts.len() >= min_agree && active.len() * 2 > good.len();
+        let eligible = group_counts.len() >= min_agree && active.len() * 2 > responded;
         // An ineligible cluster must never hide a smaller qualifying overlap.
         let score = (eligible, active.len(), group_counts.len());
         if score > best {
@@ -437,50 +512,90 @@ fn select(results: &[ServerResult], min_agree: usize) -> Selection {
             chosen = active.clone();
         }
     }
-    let chimers: Vec<_> = chosen.iter().map(|&index| &good[index]).collect();
-    let mut groups: Vec<&str> = chimers.iter().map(|c| c.1).collect();
+    let chimers: Vec<&Interval> = chosen.iter().map(|&index| &good[index]).collect();
+    let mut groups: Vec<&str> = chimers.iter().map(|c| c.group).collect();
     groups.sort_unstable();
     groups.dedup();
-    let mut offs: Vec<f64> = chimers.iter().map(|c| c.2).collect();
+    let mut offs: Vec<f64> = chimers.iter().map(|c| c.offset).collect();
     offs.sort_by(f64::total_cmp);
-    let median = (!offs.is_empty()).then(|| {
+    let low = chimers
+        .iter()
+        .map(|c| c.low)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let high = chimers.iter().map(|c| c.high).fold(f64::INFINITY, f64::min);
+    // The chosen intervals share a point, so low <= high; checked anyway because
+    // f64::clamp panics otherwise.
+    let ok = groups.len() >= min_agree && chimers.len() * 2 > responded && low <= high;
+    let offset = (ok && !offs.is_empty()).then(|| {
         let m = offs.len() / 2;
         let median = if offs.len() % 2 == 1 {
             offs[m]
         } else {
             (offs[m - 1] + offs[m]) / 2.0
         };
-        let low = chimers
-            .iter()
-            .map(|c| c.2 - c.3)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let high = chimers
-            .iter()
-            .map(|c| c.2 + c.3)
-            .fold(f64::INFINITY, f64::min);
         // Agreement constrains the correction itself, not just which servers vote.
         median.clamp(low, high)
     });
-    let ok = groups.len() >= min_agree && chimers.len() * 2 > good.len();
     Selection {
-        truechimers: chimers.iter().map(|c| c.0.to_string()).collect(),
+        truechimers: chimers.iter().map(|c| c.host.to_string()).collect(),
         groups_agreeing: groups.len(),
-        offset: if ok { median } else { None },
+        offset,
         reason: if ok {
-            format!(
-                "{} of {} responding servers agree",
-                chimers.len(),
-                good.len()
-            )
+            format!("{} of {responded} responding servers agree", chimers.len())
         } else {
             format!(
-                "not enough agreement: {} operator(s) agree, {} responded, need {} operators and a majority",
+                "not enough agreement: {} operator(s) agree, {responded} responded, need {min_agree} operators and a majority",
                 groups.len(),
-                good.len(),
-                min_agree
             )
         },
     }
+}
+
+/// Text that arrived from the network (server names, error strings) with control characters
+/// replaced, so a server cannot drive the terminal or the installer transcript.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
+/// FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, never whatever it points at.
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Opens an output file without following a symbolic link in the final path component.
+/// This process normally runs as SYSTEM or elevated, so a link planted where it writes
+/// would otherwise redirect that write to any file on the machine. The directory itself
+/// is the caller's responsibility (the installer protects the ones it creates).
+fn open_output(path: &Path, must_be_new: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut options = std::fs::OpenOptions::new();
+    if must_be_new {
+        options.write(true).create_new(true);
+    } else {
+        options.append(true).create(true);
+    }
+    let file = options.custom_flags(OPEN_REPARSE_POINT).open(path)?;
+    if file.metadata()?.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write through a reparse point",
+        ));
+    }
+    Ok(file)
+}
+
+/// Saves the raw `--slew-test` samples beside the executable, in a new file each time.
+/// That directory is exactly as trusted as the program being run elevated; a fixed path
+/// under %ProgramData% is not, because any user may create it before the first install.
+fn save_slew_test(json: &str, started_unix: u64) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate the executable: {e}"))?;
+    let dir = exe.parent().ok_or("executable has no parent directory")?;
+    let path = dir.join(format!("slew-test-{started_unix}.json"));
+    let mut file = open_output(&path, true).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(json.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 #[derive(Serialize)]
@@ -517,15 +632,18 @@ fn main() {
                         p.ppm * 1e-6 * 10.0
                     );
                 }
-                let dir = std::path::PathBuf::from(
-                    std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()),
-                )
-                .join("nts-time");
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join("slew-test.json");
-                let _ = std::fs::write(&path, serde_json::to_string(&t).unwrap());
-                let path = path.display();
-                println!("raw samples: {path}");
+                let json = serde_json::to_string(&t).expect("serialize slew test");
+                let started = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                match save_slew_test(&json, started) {
+                    Ok(path) => println!("raw samples: {}", path.display()),
+                    Err(e) => {
+                        // Never lose the measurement: fall back to the console.
+                        eprintln!("warning: raw samples not saved ({e}); printing them instead");
+                        println!("{json}");
+                    }
+                }
                 std::process::exit(0);
             }
             Err(e) => {
@@ -606,7 +724,7 @@ fn main() {
                 s.samples.len(),
                 s.samples.len() + s.sample_errors.len()
             ),
-            (None, Some(e)) => println!("{:<28} FAILED: {e}", s.host),
+            (None, Some(e)) => println!("{:<28} FAILED: {}", s.host, printable(e)),
             (None, None) => println!("{:<28} FAILED", s.host),
         }
     }
@@ -619,19 +737,13 @@ fn main() {
 
     let line = serde_json::to_string(&run).expect("serialize run");
     if let Some(path) = &cfg.log {
-        use std::io::Write;
-        if let Some(dir) = std::path::Path::new(path).parent() {
+        let path = Path::new(path);
+        if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{line}");
-            }
-            Err(e) => eprintln!("warning: cannot write log {path}: {e}"),
+        let written = open_output(path, false).and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = written {
+            eprintln!("warning: cannot write log {}: {e}", path.display());
         }
     }
     std::process::exit(code);
@@ -808,6 +920,132 @@ mod tests {
         assert_eq!(sample.unwrap().stratum, 1);
     }
 
+    /// Builds the authenticated reply a well-behaved server would send to `request`.
+    fn genuine_reply(
+        request: &[u8],
+        c2s: &Option<&dyn Cipher>,
+        s2c: &Option<&dyn Cipher>,
+    ) -> Vec<u8> {
+        let (mut packet, _) = NtpPacket::deserialize(request, c2s).unwrap();
+        packet.set_mode(NtpAssociationMode::Server);
+        packet.set_stratum(1);
+        packet.set_leap(NtpLeapIndicator::NoWarning);
+        packet.set_origin_timestamp(packet.transmit_timestamp());
+        let now = to_ntp(SystemTime::now()).unwrap().0;
+        packet.set_receive_timestamp(now);
+        packet.set_transmit_timestamp(now);
+        let mut buf = [0u8; 2048];
+        let mut cur = Cursor::new(&mut buf[..]);
+        packet.serialize(&mut cur, s2c, None).unwrap();
+        let len = cur.position() as usize;
+        buf[..len].to_vec()
+    }
+
+    #[test]
+    fn negative_or_non_finite_interval_cannot_panic_the_selector() {
+        // The review's reproduction: delay 1 ms, root delay -10 ms, zero root dispersion.
+        let mut bad = res("bad", "bad", Some(0.0), 0.001);
+        bad.best.as_mut().unwrap().root_delay = -0.010;
+        let r = [
+            res("a", "a", Some(0.010), 0.01),
+            res("b", "b", Some(0.011), 0.01),
+            res("c", "c", Some(0.009), 0.01),
+            bad,
+        ];
+        let s = select(&r, 3);
+        assert_eq!(s.offset, Some(0.010));
+        assert!(!s.truechimers.contains(&"bad".to_string()));
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let s = select(&[res("x", "x", Some(value), 0.01)], 1);
+            assert_eq!(s.offset, None, "offset {value}");
+            let s = select(&[res("x", "x", Some(0.0), value)], 1);
+            assert_eq!(s.offset, None, "delay {value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn forged_nts_nak_does_not_discard_later_authenticated_reply() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let reply = async {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            // An NTS NAK carries no authenticator: anyone who saw the request (its unique
+            // identifier and origin timestamp travel in clear) can forge one.
+            let (request, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+            let nak = NtpPacket::nts_nak_response(request);
+            let unkeyed: Option<&dyn Cipher> = None;
+            let mut nak_buf = [0u8; 2048];
+            let mut cur = Cursor::new(&mut nak_buf[..]);
+            nak.serialize(&mut cur, &unkeyed, None).unwrap();
+            let nak_len = cur.position() as usize;
+            server.send_to(&nak_buf[..nak_len], peer).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let genuine = genuine_reply(&buf[..n], &c2s, &s2c);
+            server.send_to(&genuine, peer).await.unwrap();
+        };
+        let (sample, ()) = tokio::join!(
+            one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_secs(3)),
+            reply
+        );
+        assert_eq!(sample.unwrap().stratum, 1);
+    }
+
+    #[tokio::test]
+    async fn forged_nts_nak_alone_is_reported_when_no_reply_follows() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let reply = async {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let (request, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+            let nak = NtpPacket::nts_nak_response(request);
+            let unkeyed: Option<&dyn Cipher> = None;
+            let mut nak_buf = [0u8; 2048];
+            let mut cur = Cursor::new(&mut nak_buf[..]);
+            nak.serialize(&mut cur, &unkeyed, None).unwrap();
+            let nak_len = cur.position() as usize;
+            server.send_to(&nak_buf[..nak_len], peer).await.unwrap();
+        };
+        let (sample, ()) = tokio::join!(
+            one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(200)),
+            reply
+        );
+        let error = sample.err().unwrap();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(error.contains("NTS NAK"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn icmp_port_unreachable_does_not_end_the_wait_early() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        // A port nothing listens on: Windows turns the ICMP port-unreachable into
+        // WSAECONNRESET on the next receive of a connected UDP socket.
+        let closed = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(closed).await.unwrap();
+        let error = one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(300))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("deadline"), "{error}");
+    }
+
     #[test]
     fn numeric_options_reject_nonfinite_and_unsafe_values() {
         for flag in ["--max-offset", "--step-threshold", "--max-slew-ppm"] {
@@ -831,6 +1069,68 @@ mod tests {
             .is_ok()
         );
         assert!(parse_args(["--max-slew-ppm".into(), "0.001".into()]).is_ok());
+    }
+
+    #[test]
+    fn unusable_responder_still_counts_against_the_majority() {
+        let unusable = || {
+            let mut r = res("bad", "bad", Some(0.0), 0.001);
+            r.best.as_mut().unwrap().root_delay = -0.010;
+            r
+        };
+        let r = [
+            res("a", "a", Some(0.0), 0.01),
+            res("b", "b", Some(0.0), 0.01),
+            unusable(),
+            unusable(),
+        ];
+        let s = select(&r, 2);
+        assert_eq!(s.groups_agreeing, 2);
+        assert_eq!(s.offset, None, "2 of 4 responders is not a majority");
+    }
+
+    #[test]
+    fn network_text_is_printed_without_control_characters() {
+        assert_eq!(
+            printable("resolve evil\x1b[2J\r\nhost\x07: no address"),
+            "resolve evil\u{fffd}[2J\u{fffd}\u{fffd}host\u{fffd}: no address"
+        );
+        assert_eq!(
+            printable("NTS-KE: zeit ist ünverfügbar"),
+            "NTS-KE: zeit ist ünverfügbar"
+        );
+    }
+
+    #[test]
+    fn output_files_are_never_overwritten_or_written_through_links() {
+        let dir = std::env::temp_dir().join(format!("nts-time-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("runs.jsonl");
+        for line in ["one", "two"] {
+            writeln!(open_output(&log, false).unwrap(), "{line}").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        let error = open_output(&log, true).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+
+        // Creating a symbolic link needs a privilege (or Developer Mode); CI runs elevated.
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "untouched").unwrap();
+        let link = dir.join("link.jsonl");
+        let dangling = dir.join("dangling.json");
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok()
+            && std::os::windows::fs::symlink_file(dir.join("missing.txt"), &dangling).is_ok();
+        if linked {
+            assert!(open_output(&link, false).is_err());
+            assert!(open_output(&link, true).is_err());
+            assert!(open_output(&dangling, true).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+            assert!(!dir.join("missing.txt").exists());
+        } else {
+            eprintln!("SKIPPED symbolic-link assertions: no privilege to create links");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -103,7 +103,7 @@ Everything it touches is listed here, and `uninstall.ps1` reverses all of it.
 
 Your original W32Time settings are saved once, to `%ProgramData%\nts-time\w32time-backup.json`, before anything changes. A reinstall never overwrites that backup.
 
-The installer checks existing program/data directories, logs, and backups before writing to them. It refuses reparse points (including junctions and symbolic links), untrusted owners, and files or directories writable by untrusted principals. Existing SYSTEM, Administrators, and Windows TrustedInstaller permissions are trusted. Installed directories receive a protected ACL granting SYSTEM and Administrators full access and Users read/execute access. Keep `install-security.ps1` next to `install.ps1`; both are included in release archives.
+Before writing anything, the installer checks the program and data directories and every file and folder already inside them, not only the files it writes. It refuses reparse points (including junctions and symbolic links), untrusted owners, and files or directories writable by untrusted principals. Existing SYSTEM, Administrators, and Windows TrustedInstaller permissions are trusted. Installed directories receive a protected ACL granting SYSTEM and Administrators full access and Users read/execute access. `uninstall.ps1` makes the same checks before it reads the backup, and only writes back the kinds of value Windows stores in those settings. Keep `install-security.ps1` next to `install.ps1` and `uninstall.ps1`; all three are included in release archives.
 
 > [!WARNING]
 > Turning <mark>Settings &rarr; Time &amp; language &rarr; Set time automatically</mark> back **on** switches W32Time back to plain NTP. It will then fight nts-time over the clock. Leave it off, or run `uninstall.ps1` first.
@@ -134,7 +134,7 @@ Each run is one shot: it queries every server, decides, corrects, and exits. The
 
 <dl>
   <dt>&#x1F512;&ensp;Authenticated or nothing</dt>
-  <dd>A reply is dropped if its NTS authenticator doesn't decrypt, if our unique identifier and origin timestamp aren't echoed inside the authenticated part, if it's a kiss-o&rsquo;-death, if the server says it's unsynchronised, or if its root distance is over 1&nbsp;s. Malformed and oversized packets do not prevent a later valid reply from being accepted within the same fixed deadline. Cookies are never reused.</dd>
+  <dd>A reply is dropped if its NTS authenticator doesn't decrypt, if our unique identifier and origin timestamp aren't echoed inside the authenticated part, if it's a kiss-o&rsquo;-death, if the server says it's unsynchronised, or if its root distance is over 1&nbsp;s. Malformed and oversized packets, ICMP errors, and unauthenticated NTS NAKs (which anyone who can see the request can forge) do not prevent a later valid reply from being accepted within the same fixed deadline. Cookies are never reused.</dd>
   <dt>&#x2696;&#xFE0F;&ensp;Independent agreement</dt>
   <dd>Each server's lowest-delay sample becomes an interval <var>offset</var>&nbsp;&plusmn;&nbsp;(<var>delay</var>/2&nbsp;+&nbsp;<var>root&nbsp;delay</var>/2&nbsp;+&nbsp;<var>root&nbsp;dispersion</var>&nbsp;+&nbsp;2&nbsp;ms). With the default <code>--min-agree 3</code>, the clock moves only if intervals from at least <b>3 distinct operators</b>, and a <b>majority</b> of the servers that responded, overlap. Selection considers the operator requirement while finding an overlap, then clamps the median correction to the intersection of every selected interval. Lowering <code>--min-agree</code> explicitly weakens the operator requirement.</dd>
   <dt>&#x1F4CF;&ensp;Bounded corrections</dt>
@@ -184,8 +184,8 @@ Reference
 | `--max-offset SECS` | `86400` | Refuse corrections larger than this |
 | `--step-threshold SECS` | `0.128` | Step at or above this, slew below |
 | `--max-slew-ppm PPM` | `500` | Finite slew rate, greater than 0 and at most 500; slews over five minutes fall back to a step |
-| `--log FILE` | none | Append one JSON line per run (every sample, the selection, the action) |
-| `--slew-test` | | Diagnostic: runs 0, +500, &minus;500, 0&nbsp;ppm for 10&nbsp;s each and prints the drift actually measured. Needs admin, and moves the clock by &lt;&nbsp;5&nbsp;ms |
+| `--log FILE` | none | Append one JSON line per run (every sample, the selection, the action). Refuses to write through a symbolic link |
+| `--slew-test` | | Diagnostic: runs 0, +500, &minus;500, 0&nbsp;ppm for 10&nbsp;s each and prints the drift actually measured. Needs admin, and moves the clock by &lt;&nbsp;5&nbsp;ms. The raw samples go to a new `slew-test-<unix time>.json` next to `nts-time.exe` |
 | `--version` | | Print version |
 
 Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>64</samp> bad arguments.
@@ -230,6 +230,8 @@ w32tm /stripchart /computer:time.nist.gov /dataonly /samples:3
   <dd>TLS needs a roughly correct date to check certificates. If the clock is off by months, for example after a dead <abbr title="real-time clock">RTC</abbr> battery, set the date by hand once, then run again. This is deliberate: nts-time never trusts unauthenticated time to bootstrap.</dd>
   <dt><samp>not enough agreement</samp> (exit 2)</dt>
   <dd>Fewer than 3 operators answered, or they disagreed. The clock was not touched. Look at the per-server errors in the log.</dd>
+  <dt><samp>Refusing installation item &hellip;</samp> or <samp>Refusing reparse point &hellip;</samp></dt>
+  <dd>Something already at the path named in the message is owned or writable by an account other than SYSTEM, Administrators or TrustedInstaller, or is a link. Nothing was changed. Any user can create <code>%ProgramData%\nts-time</code> before the first install, so look at what is there, then delete it or fix its permissions and run the script again.</dd>
   <dt><samp>SeSystemtimePrivilege not held</samp></dt>
   <dd><code>--apply</code> was run without admin rights. The scheduled task runs as SYSTEM, so this only happens when you run it by hand.</dd>
   <dt>Scripts won't run (<samp>&hellip; is not digitally signed</samp>)</dt>
@@ -262,7 +264,7 @@ Uninstall
 .\uninstall.ps1
 ```
 
-This removes the task and the program, restores W32Time from your backup (or the Windows defaults if there's no backup), and resyncs. Logs in `%ProgramData%\nts-time` are kept; delete the folder yourself if you don't want them.
+This removes the task and the program, restores W32Time from your backup (or the Windows defaults if there's no backup), and resyncs. If a sync is running it waits for it to finish first. Logs in `%ProgramData%\nts-time` are kept, and so is anything else next to the program, such as `--slew-test` results; delete those folders yourself if you don't want them.
 
 Limitations
 -----------
@@ -270,6 +272,7 @@ Limitations
 - **One-shot, not a full daemon.** There's no long-term frequency estimate, so the clock drifts freely between runs and is pulled back every 15&nbsp;minutes. On the machine it was developed on, that kept the clock within a few milliseconds of NIST. That's ample for TLS, Kerberos, logs and 2FA, but this isn't the tool for sub-millisecond timing.
 - **Windows 10/11, x64.** Developed and tested on Windows&nbsp;11 build 26200. Other builds should work, since the APIs exist from Windows&nbsp;10, but haven't been tried. Reports are welcome.
 - **Client only.** It doesn't serve time to other machines.
+- **Delay attacks are bounded, not prevented.** NTS authenticates what a server said, not how long the packet took. Someone on the network path can hold packets back and shift a measurement by up to half the round-trip delay. Replies that took over 2&nbsp;s are discarded, so the shift is under 1&nbsp;s, and it doesn't accumulate from one run to the next.
 - Built on [`ntp-proto`][ntp-proto]'s internal API, pinned to `=1.9.0`. Upgrading means re-checking that API.
 
 License
