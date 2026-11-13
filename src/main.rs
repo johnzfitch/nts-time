@@ -1026,6 +1026,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_an_authenticated_kiss_ends_the_wait() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        // Serializes a stratum-0 reply carrying kiss code DENY, with or without the NTS keys.
+        let deny = |request: &[u8], authenticated: bool| {
+            let (request, _) = NtpPacket::deserialize(request, &c2s).unwrap();
+            let unkeyed: Option<&dyn Cipher> = None;
+            let (mut packet, cipher) = if authenticated {
+                let mut packet = request;
+                packet.set_mode(NtpAssociationMode::Server);
+                packet.set_stratum(0);
+                packet.set_origin_timestamp(packet.transmit_timestamp());
+                (packet, &s2c)
+            } else {
+                (NtpPacket::nts_nak_response(request), &unkeyed)
+            };
+            packet.set_reference_id(ntp_proto::ReferenceId::KISS_DENY);
+            let mut buf = [0u8; 2048];
+            let mut cur = Cursor::new(&mut buf[..]);
+            packet.serialize(&mut cur, cipher, None).unwrap();
+            let len = cur.position() as usize;
+            buf[..len].to_vec()
+        };
+        for authenticated in [false, true] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.connect(server.local_addr().unwrap()).await.unwrap();
+            let reply = async {
+                let mut buf = [0u8; 2048];
+                let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+                let kiss = deny(&buf[..n], authenticated);
+                server.send_to(&kiss, peer).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let genuine = genuine_reply(&buf[..n], &c2s, &s2c);
+                server.send_to(&genuine, peer).await.unwrap();
+            };
+            let (sample, ()) = tokio::join!(
+                one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_secs(3)),
+                reply
+            );
+            if authenticated {
+                let error = sample.err().unwrap();
+                assert!(error.contains("kiss-o'-death"), "{error}");
+            } else {
+                assert_eq!(sample.unwrap().stratum, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn icmp_port_unreachable_does_not_end_the_wait_early() {
         let keys = ntp_proto::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());

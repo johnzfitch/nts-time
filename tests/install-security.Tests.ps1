@@ -48,21 +48,39 @@ $script:directory = $true
 $script:reparsePath = ''
 $script:setFails = $false
 $script:setCalls = 0
+$script:children = @()
+$script:childPath = ''
+$script:childAcl = $null
+$script:plantOnCreate = $null
 function Test-Path { param($LiteralPath) return ($LiteralPath -ne $script:targetPath -or $script:exists) }
 function Get-Item {
     [CmdletBinding()] param($LiteralPath, [switch]$Force)
     $attributes = [IO.FileAttributes]::Normal
     if ($LiteralPath -eq $script:reparsePath) { $attributes = [IO.FileAttributes]::ReparsePoint }
-    return [pscustomobject]@{ Attributes = $attributes; PSIsContainer = $script:directory }
+    return [pscustomobject]@{ Attributes = $attributes; PSIsContainer = ($script:directory -and $LiteralPath -ne $script:childPath) }
 }
-function Get-Acl { [CmdletBinding()] param($LiteralPath) return $script:mockAcl }
+function Get-ChildItem {
+    [CmdletBinding()] param($LiteralPath, [switch]$Force)
+    if ($LiteralPath -eq $script:targetPath) { return $script:children }
+    return @()
+}
+function Get-Acl {
+    [CmdletBinding()] param($LiteralPath)
+    if ($LiteralPath -eq $script:childPath) { return $script:childAcl }
+    return $script:mockAcl
+}
 function Set-Acl {
     [CmdletBinding()] param($LiteralPath, $AclObject)
     if ($script:setFails) { throw 'simulated Set-Acl failure' }
     $script:mockAcl = $AclObject
     $script:setCalls++
 }
-function New-Item { [CmdletBinding()] param($Path, $ItemType) $script:exists = $true }
+function New-Item {
+    [CmdletBinding()] param($Path, $ItemType)
+    $script:exists = $true
+    # Another process winning the race between directory creation and the ACL change.
+    if ($script:plantOnCreate) { $script:children = @($script:plantOnCreate) }
+}
 
 Initialize-ProtectedInstallDirectory -Path $script:targetPath
 Assert-True ($script:setCalls -eq 1) 'Valid existing directory must be protected'
@@ -105,6 +123,27 @@ $script:mockAcl = New-ProtectedDirectoryAcl
 $script:directory = $true
 $script:setFails = $true
 Assert-Throws { Initialize-ProtectedInstallDirectory -Path $script:targetPath } '*simulated Set-Acl failure*'
+$script:setFails = $false
+
+# %ProgramData% lets any user add files to a folder created in it until that folder's own
+# ACL is in place. A file planted in that window keeps its owner afterwards, so a new
+# directory must be checked again, contents included, once it is protected.
+$script:childPath = Join-Path $script:targetPath 'w32time-backup.json'
+$script:childAcl = New-ProtectedDirectoryAcl
+$script:childAcl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')))
+$script:plantOnCreate = [pscustomobject]@{
+    FullName = $script:childPath; PSIsContainer = $false; Attributes = [IO.FileAttributes]::Normal
+}
+$script:mockAcl = New-ProtectedDirectoryAcl
+$script:exists = $false
+Assert-Throws { Initialize-ProtectedInstallDirectory -Path $script:targetPath } "*owned by an untrusted principal: $($script:childPath)*"
+$script:plantOnCreate.Attributes = [IO.FileAttributes]::ReparsePoint
+$script:children = @()
+$script:exists = $false
+Assert-Throws { Initialize-ProtectedInstallDirectory -Path $script:targetPath } '*reparse point*'
+$script:children = @()
+$script:plantOnCreate = $null
+$script:childPath = ''
 
 # The backup uninstall.ps1 applies while elevated: a real one must pass unchanged, and
 # anything Windows would not have stored there must be refused before it is written back.

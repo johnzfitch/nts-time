@@ -99,7 +99,9 @@ function Initialize-ProtectedInstallDirectory {
         New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null
     }
     Set-Acl -LiteralPath $Path -AclObject (New-ProtectedDirectoryAcl) -ErrorAction Stop
-    Assert-TrustedInstallItem -Path $Path -Directory
+    # Contents too: until Set-Acl lands, a directory just created under %ProgramData% inherits
+    # rules that let any user add files to it, and such a file keeps its owner afterwards.
+    Assert-TrustedInstallTree -Path $Path
 }
 
 function ConvertTo-ValidatedW32TimeBackup {
