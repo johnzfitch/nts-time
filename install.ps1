@@ -16,7 +16,9 @@
     Only run nts-time once without --apply and print what it would do. Changes nothing.
 #>
 param(
-    [string]$Servers = '',
+    # The same characters nts-time accepts, so the value means the same thing to both
+    # PowerShell editions and inside the scheduled task's argument string.
+    [ValidatePattern('^[A-Za-z0-9.:=,_ -]*$')][string]$Servers = '',
     [ValidateRange(1, 1440)][int]$IntervalMinutes = 15,
     [switch]$DryRun
 )
@@ -51,11 +53,10 @@ $taskName  = 'Sync'
 
 # Validate existing contents before changing parent ACLs: propagation must not hide
 # previously writable files (or writable handles that were opened before installation).
-Assert-TrustedInstallItem -Path $binDir -Directory
-Assert-TrustedInstallItem -Path $dataDir -Directory
-foreach ($path in @($exe, $log, $backup, (Join-Path $dataDir 'install.log'))) {
-    Assert-TrustedInstallItem -Path $path
-}
+# Every existing file is checked, not just the ones written below: a planted DLL beside
+# the program would be loaded by the SYSTEM task.
+Assert-TrustedInstallTree -Path $binDir
+Assert-TrustedInstallTree -Path $dataDir
 Initialize-ProtectedInstallDirectory -Path $binDir
 Initialize-ProtectedInstallDirectory -Path $dataDir
 Start-Transcript -Append -Path (Join-Path $dataDir 'install.log') | Out-Null
