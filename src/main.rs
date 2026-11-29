@@ -10,6 +10,7 @@
 //! response validation) comes from `ntp-proto`, the library behind ntpd-rs.
 
 mod clock;
+mod install;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -56,6 +57,8 @@ fn usage() -> ! {
          \x20               [--servers host=group,host=group,...] [--samples N]\n\
          \x20               [--min-agree N] [--max-offset SECS] [--step-threshold SECS]\n\
          \x20               [--max-slew-ppm PPM] [--log FILE.jsonl]\n\
+         \x20      nts-time install [--servers host=group,...] [--interval MINUTES]\n\
+         \x20      nts-time uninstall\n\
          Without --apply nothing on the clock is changed."
     );
     std::process::exit(64)
@@ -610,7 +613,25 @@ struct Run {
 }
 
 fn main() {
+    // Later LoadLibrary calls (by this program or its libraries) look in System32 only, never
+    // in the directory the program was started from. Static imports: see build.rs.
+    unsafe {
+        windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("install" | "uninstall")
+    ) {
+        std::process::exit(install::command(&args));
+    }
+    // Double-clicked in Explorer (a console of its own, someone at the keyboard): report, then
+    // offer to install. Every other way of starting it without arguments behaves as before.
+    if args.is_empty() && install::os::owns_interactive_console() {
+        std::process::exit(install::interactive());
+    }
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         println!("nts-time {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -656,11 +677,17 @@ fn main() {
         eprintln!("error: {e}");
         usage()
     });
+    std::process::exit(run_and_report(&cfg));
+}
+
+/// One run: query every server, select, correct the clock if `--apply`, print the report,
+/// append the JSON line to `--log`. Returns the process exit code.
+fn run_and_report(cfg: &Config) -> i32 {
     let started = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs_f64(),
         Err(_) => {
             eprintln!("error: system clock before 1970; set the approximate date first");
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -668,7 +695,7 @@ fn main() {
         // Undo any slew a previous run left behind if it was killed mid-correction.
         if let Err(e) = clock::prepare() {
             eprintln!("error: {e}");
-            std::process::exit(1);
+            return 1;
         }
     }
 
@@ -746,7 +773,7 @@ fn main() {
             eprintln!("warning: cannot write log {}: {e}", path.display());
         }
     }
-    std::process::exit(code);
+    code
 }
 
 #[cfg(test)]

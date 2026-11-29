@@ -62,6 +62,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "::warning::dry run exited $LASTEXITCODE (network may be restricted on runners)" }
           exit 0
 
+      # The runner is disposable and elevated: install, reinstall, uninstall with the installed
+      # copy, reinstall, and uninstall with the PowerShell fallback, checking each state.
+      - name: Self-install end-to-end (changes this runner)
+        shell: pwsh
+        run: .\tests\self-install.e2e.ps1 -Exe target\release\nts-time.exe
+
       - name: Package
         shell: pwsh
         run: |
@@ -70,17 +76,21 @@ jobs:
           New-Item -ItemType Directory $dir | Out-Null
           Copy-Item target\release\nts-time.exe, install.ps1, install-security.ps1, uninstall.ps1, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY.md $dir
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
-          $files = @("$dir.zip", "target\release\nts-time.exe")
+          # The program on its own is the installer: download, double-click, approve.
+          Copy-Item target\release\nts-time.exe "$dir.exe"
+          $files = @("$dir.zip", "$dir.exe")
           $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), (Split-Path $_ -Leaf) } |
             Set-Content -Encoding ascii SHA256SUMS.txt
           Get-Content SHA256SUMS.txt
           "ZIP=$dir.zip" >> $env:GITHUB_ENV
+          "EXE=$dir.exe" >> $env:GITHUB_ENV
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nts-time-windows-x64
           path: |
             ${{ env.ZIP }}
+            ${{ env.EXE }}
             SHA256SUMS.txt
 
   release:
@@ -103,7 +113,9 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: "nts-time-*-windows-x64.zip"
+          subject-path: |
+            nts-time-*-windows-x64.zip
+            nts-time-*-windows-x64.exe
 
       - name: Create release
         shell: pwsh
@@ -111,4 +123,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $zip = Get-ChildItem nts-time-*-windows-x64.zip | Select-Object -First 1
-          gh release create $env:GITHUB_REF_NAME $zip.FullName SHA256SUMS.txt --title "nts-time $env:GITHUB_REF_NAME" --generate-notes
+          $exe = Get-ChildItem nts-time-*-windows-x64.exe | Select-Object -First 1
+          gh release create $env:GITHUB_REF_NAME $exe.FullName $zip.FullName SHA256SUMS.txt --title "nts-time $env:GITHUB_REF_NAME" --generate-notes

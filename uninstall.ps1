@@ -80,6 +80,10 @@ if ($restore) {
     Write-Host 'no backup found; restored Windows defaults (time.windows.com, NTP)'
 }
 
+# The Settings > Apps entry that `nts-time.exe install` adds, so this script can also undo
+# an installation made by the program itself.
+Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time' -Recurse -ErrorAction SilentlyContinue
+
 Start-Service W32Time
 w32tm /config /update | Out-Null
 w32tm /resync

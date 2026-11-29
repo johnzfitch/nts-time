@@ -1,0 +1,126 @@
+# End-to-end test of `nts-time.exe install` / `uninstall` on a real machine: changes W32Time,
+# registers a SYSTEM task, writes Program Files, ProgramData and the Settings > Apps entry, and
+# lets the first run set the clock. Runs only on a disposable CI runner (elevated), never on a
+# workstation: it refuses unless GITHUB_ACTIONS is "true".
+param([Parameter(Mandatory = $true)][string]$Exe)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'self-install.e2e.ps1 changes the machine; it runs only on CI runners' }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'runner is not elevated'
+}
+
+$script:checks = 0
+function Assert-True($Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+    $script:checks++
+}
+
+$Exe = (Resolve-Path $Exe).Path
+$binDir    = Join-Path $env:ProgramFiles 'nts-time'
+$dataDir   = Join-Path $env:ProgramData 'nts-time'
+$installed = Join-Path $binDir 'nts-time.exe'
+$backup    = Join-Path $dataDir 'w32time-backup.json'
+$appsKey   = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time'
+$w32Param  = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters'
+$w32Config = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Config'
+$w32Tasks  = '\Microsoft\Windows\Time Synchronization\'
+
+function Get-W32TimeState {
+    [ordered]@{
+        Type      = (Get-ItemProperty $w32Param).Type
+        NtpServer = (Get-ItemProperty $w32Param).NtpServer
+        Seeding   = (Get-ItemProperty $w32Config -ErrorAction SilentlyContinue).UtilizeSslTimeData
+        StartType = (Get-Service W32Time).StartType.ToString()
+        Tasks     = (@(Get-ScheduledTask -TaskPath $w32Tasks | Sort-Object TaskName | ForEach-Object { "$($_.TaskName)=$($_.State -ne 'Disabled')" }) -join ',')
+    }
+}
+
+function Assert-Installed([int]$Interval) {
+    Assert-True (Test-Path -LiteralPath $installed) 'program not copied to Program Files'
+    $t = Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync'
+    Assert-True ($t.Principal.UserId -in @('SYSTEM', 'S-1-5-18')) "task must run as SYSTEM, runs as $($t.Principal.UserId)"
+    Assert-True ($t.Principal.RunLevel -eq 'Highest') "task run level is $($t.Principal.RunLevel)"
+    Assert-True ($t.Actions[0].Execute -eq $installed) "task runs $($t.Actions[0].Execute)"
+    Assert-True ($t.Actions[0].Arguments -like '--apply --log *runs.jsonl*') "task arguments: $($t.Actions[0].Arguments)"
+    Assert-True (@($t.Triggers).Count -eq 2) 'expected a boot trigger and a repeating trigger'
+    $repeat = @($t.Triggers | Where-Object { $_.Repetition.Interval })[0]
+    Assert-True ($repeat.Repetition.Interval -eq "PT${Interval}M") "repetition is $($repeat.Repetition.Interval)"
+    Assert-True ($t.Settings.MultipleInstances -eq 'IgnoreNew') 'multiple instances policy'
+    Assert-True ($t.Settings.ExecutionTimeLimit -eq 'PT30M') 'execution time limit'
+    $s = Get-W32TimeState
+    Assert-True ($s.Type -eq 'NoSync') "W32Time Type is $($s.Type)"
+    Assert-True ($s.Seeding -eq 0) 'Secure Time Seeding must be off'
+    Assert-True ($s.Tasks -notlike '*=True*') "W32Time tasks must be disabled: $($s.Tasks)"
+    Assert-True ((Get-Service W32Time).Status -eq 'Stopped') 'W32Time must be stopped'
+    Assert-True (Test-Path -LiteralPath $backup) 'W32Time backup missing'
+    $apps = Get-ItemProperty $appsKey
+    Assert-True ($apps.UninstallString -eq "`"$installed`" uninstall") "UninstallString: $($apps.UninstallString)"
+    Assert-True ($apps.DisplayName -eq 'nts-time' -and $apps.NoModify -eq 1) 'Apps entry fields'
+    foreach ($dir in @($binDir, $dataDir)) {
+        $acl = Get-Acl -LiteralPath $dir
+        Assert-True $acl.AreAccessRulesProtected "$dir must not inherit"
+        Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') "$dir owner"
+    }
+}
+
+function Assert-Uninstalled($Original) {
+    Assert-True ($null -eq (Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync' -ErrorAction SilentlyContinue)) 'task still registered'
+    Assert-True (-not (Test-Path $appsKey)) 'Settings > Apps entry still present'
+    Assert-True (-not (Test-Path -LiteralPath $installed)) 'program still installed'
+    $s = Get-W32TimeState
+    foreach ($k in @('Type', 'NtpServer', 'Seeding', 'StartType', 'Tasks')) {
+        Assert-True ("$($s[$k])" -eq "$($Original[$k])") "W32Time $k not restored: '$($s[$k])' (was '$($Original[$k])')"
+    }
+    Assert-True (-not (Test-Path -LiteralPath $backup)) 'backup must be renamed after restoring'
+}
+
+$original = Get-W32TimeState
+Write-Output "original W32Time state: $($original | ConvertTo-Json -Compress)"
+
+# 1. Install from the build directory, as a user would from Downloads.
+& $Exe install --interval 30
+Assert-True ($LASTEXITCODE -eq 0) "install exited $LASTEXITCODE"
+Assert-Installed 30
+# The task must really have run, as SYSTEM, with --apply: the account argument and the start
+# boundary are only proven by a run, not by the stored definition.
+$runs = Join-Path $dataDir 'runs.jsonl'
+Assert-True (Test-Path -LiteralPath $runs) 'the first scheduled run wrote no log line'
+$last = Get-Content -LiteralPath $runs -Tail 1 | ConvertFrom-Json
+Assert-True ($last.apply -eq $true) 'the scheduled run did not run with --apply'
+Write-Output "first scheduled run: $($last.action)"
+$info = Get-ScheduledTaskInfo -TaskPath '\nts-time\' -TaskName 'Sync'
+Assert-True ($info.LastTaskResult -in @(0, 2, 3)) "first scheduled run returned $($info.LastTaskResult)"
+if ($info.LastTaskResult -ne 0) { Write-Output "::warning::first scheduled run returned $($info.LastTaskResult) (servers disagreed or offset too large)" }
+$backupHash = (Get-FileHash -LiteralPath $backup).Hash
+
+# 2. Reinstall over it: same result, and the original backup is kept.
+& $Exe install
+Assert-True ($LASTEXITCODE -eq 0) "reinstall exited $LASTEXITCODE"
+Assert-Installed 15
+Assert-True ((Get-FileHash -LiteralPath $backup).Hash -eq $backupHash) 'reinstall must keep the original backup'
+
+# 3. Uninstall with the installed copy, as Settings > Apps does: it cannot delete itself,
+#    so it is renamed and scheduled for deletion at the next restart.
+& $installed uninstall
+Assert-True ($LASTEXITCODE -eq 0) "uninstall exited $LASTEXITCODE"
+Assert-Uninstalled $original
+$pending = @(Get-ChildItem -LiteralPath $binDir -Filter 'nts-time.exe.uninstalled-*' -Force)
+Assert-True ($pending.Count -eq 1) 'running copy must be renamed for deletion at restart'
+$renames = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations).PendingFileRenameOperations
+Assert-True (@($renames | Where-Object { $_ -like "*$($pending[0].Name)" }).Count -eq 1) 'deletion at restart not scheduled'
+
+# 4. Reinstall before that restart: the new program must not be the file scheduled for deletion.
+& $Exe install
+Assert-True ($LASTEXITCODE -eq 0) "install after uninstall exited $LASTEXITCODE"
+Assert-Installed 15
+$renames = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations).PendingFileRenameOperations
+Assert-True (@($renames | Where-Object { $_ -like '*\nts-time.exe' }).Count -eq 0) 'the reinstalled program is scheduled for deletion'
+
+# 5. The PowerShell fallback undoes an installation made by the program.
+& (Join-Path $PSScriptRoot '..\uninstall.ps1')
+Assert-Uninstalled $original
+
+Write-Output "Self-install end-to-end: $script:checks assertions passed"
