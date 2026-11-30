@@ -281,6 +281,74 @@ pub fn capture_system_tool(name: &str, args: &[&str]) -> Result<(i32, String), S
 }
 
 /// Case-insensitive comparison of two absolute paths, as NTFS compares names.
+/// The NT name (\Device\HarddiskVolumeN\...) of the file this process's image was mapped
+/// from. Unlike `current_exe`, which keeps the name the program was started under, this
+/// follows a rename of that file.
+fn image_file_name() -> Result<String, String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let mut buf = vec![0u16; 32_768];
+    let n = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            base,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    if n == 0 {
+        return Err(format!(
+            "cannot find the file this program was started from: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+/// Opens the file this process is running from, for reading, and makes sure it is that file.
+///
+/// The download stays writable by its user while this runs, and a running program's file can
+/// be renamed: another program could move it aside and put a different file under its name
+/// after the administrator approved this one. So the file is opened by the name Windows has
+/// for the mapped image now, with sharing that stops anyone from writing, renaming or
+/// deleting it while it is open; then that name is asked for again and must not have
+/// changed. The opened file is pinned under that name from the open on, and the image still
+/// has the name afterwards; two files cannot share a name, so they are one file. (The same
+/// call both times: it can give 8.3 short names, which other calls spell out in full.)
+pub fn open_running_image() -> Result<std::fs::File, String> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, OPEN_EXISTING};
+    let again = "download nts-time again and run the new copy";
+    let before = image_file_name()?;
+    let name = wide(format!(r"\\?\GLOBALROOT{before}"));
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "cannot open the file this program was started from ({}); {again}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    if image_file_name()? != before {
+        return Err(format!(
+            "the file this program was started from was replaced while it ran; {again}"
+        ));
+    }
+    Ok(file)
+}
+
 pub fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         std::path::absolute(p)
@@ -306,6 +374,29 @@ mod tests {
             quote_arg("C:\\dir with space\\"),
             "\"C:\\dir with space\\\\\""
         );
+    }
+
+    #[test]
+    fn the_running_image_is_read_from_its_own_file() {
+        use std::io::Read;
+        let mut bytes = vec![];
+        open_running_image()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(
+            bytes,
+            std::fs::read(std::env::current_exe().unwrap()).unwrap()
+        );
+        // While setup holds it, the file cannot be renamed (which is how it could be swapped).
+        let held = open_running_image().unwrap();
+        let me = std::env::current_exe().unwrap();
+        let aside = me.with_extension("moved");
+        if std::fs::rename(&me, &aside).is_ok() {
+            let _ = std::fs::rename(&aside, &me);
+            panic!("the running image was renamed while held");
+        }
+        drop(held);
     }
 
     #[test]

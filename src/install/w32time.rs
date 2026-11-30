@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD,
     REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
@@ -167,6 +167,16 @@ impl Key {
 
     pub fn set_dword(&self, name: &str, value: u32) -> Result<(), String> {
         self.set(name, REG_DWORD, &value.to_le_bytes())
+    }
+
+    /// Removes a value; one that is not there is not an error.
+    pub fn delete_value(&self, name: &str) -> Result<(), String> {
+        let value = wide(name);
+        let code = unsafe { RegDeleteValueW(self.0, value.as_ptr()) };
+        if code != 0 && code != ERROR_FILE_NOT_FOUND {
+            return Err(format!("delete value {name}: error {code}"));
+        }
+        Ok(())
     }
 
     fn set(&self, name: &str, kind: u32, bytes: &[u8]) -> Result<(), String> {
@@ -388,8 +398,9 @@ pub struct Restore {
 /// Port of `ConvertTo-ValidatedW32TimeBackup`. Uninstall runs elevated and writes these values
 /// to the W32Time registry keys and to the service and task configuration. The backup's ACL
 /// is checked before it is read; this is the second line of defence: only the kinds of value
-/// Windows itself stores there are accepted. Unlike PowerShell's `-in`, comparisons are
-/// case-sensitive; both installers write the exact spellings.
+/// Windows itself stores there are accepted. Like PowerShell's `-in`, the known names match
+/// regardless of case (both installers save the registry's own spelling, which may be "ntp"),
+/// and the result uses the canonical spelling.
 pub fn validate(text: &str) -> Result<Restore, String> {
     // Windows PowerShell 5.1's Set-Content -Encoding UTF8 starts the file with a BOM.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -398,9 +409,9 @@ pub fn validate(text: &str) -> Result<Restore, String> {
     let Value::Object(fields) = value else {
         return Err("W32Time backup is not a JSON object".into());
     };
-    let string_in = |name: &str, allowed: &[&str]| -> Result<String, String> {
+    let string_in = |name: &str, allowed: &[&'static str]| -> Result<String, String> {
         match fields.get(name) {
-            Some(Value::String(s)) if allowed.contains(&s.as_str()) => Ok(s.clone()),
+            Some(Value::String(s)) if let Some(c) = canonical(s, allowed) => Ok(c.to_string()),
             other => Err(format!(
                 "W32Time backup has an unexpected {name}: {}",
                 other.map_or("(missing)".to_string(), |v| v.to_string())
@@ -452,9 +463,10 @@ pub fn validate(text: &str) -> Result<Restore, String> {
         };
         match task.get("state") {
             Some(Value::String(s))
-                if ["Ready", "Running", "Queued", "Disabled", "Unknown"].contains(&s.as_str()) =>
+                if let Some(state) =
+                    canonical(s, &["Ready", "Running", "Queued", "Disabled", "Unknown"]) =>
             {
-                if s != "Disabled" {
+                if state != "Disabled" {
                     enable_tasks.push(name);
                 }
             }
@@ -474,6 +486,11 @@ pub fn validate(text: &str) -> Result<Restore, String> {
     })
 }
 
+/// The allowed spelling that `s` matches, ignoring ASCII case.
+fn canonical(s: &str, allowed: &[&'static str]) -> Option<&'static str> {
+    allowed.iter().copied().find(|a| a.eq_ignore_ascii_case(s))
+}
+
 // ---------------------------------------------------------------- changes
 
 /// Stops plain NTP: no sync source for W32Time, Secure Time Seeding off (it sets the clock
@@ -487,6 +504,13 @@ pub fn disable_windows_sync() -> Result<(), String> {
     Service::open(true)?.stop()
 }
 
+/// Whether W32Time's sync is off (Type NoSync), which is the case exactly while nts-time is
+/// the time source. Readable by any account.
+pub fn sync_is_off() -> Result<bool, String> {
+    let kind = Key::open(PARAMETERS, false)?.get_string("Type")?;
+    Ok(kind.is_some_and(|k| k.eq_ignore_ascii_case("NoSync")))
+}
+
 /// Writes a validated backup back, or Windows 11's defaults when there is none.
 pub fn restore(saved: Option<&Restore>) -> Result<String, String> {
     let params = Key::open(PARAMETERS, true)?;
@@ -498,12 +522,15 @@ pub fn restore(saved: Option<&Restore>) -> Result<String, String> {
     let summary = match saved {
         Some(r) => {
             params.set_string("Type", &r.kind)?;
+            super::fail_point("restore")?;
             if let Some(server) = &r.ntp_server {
                 params.set_string("NtpServer", server)?;
             }
             Service::open(true)?.set_start_type(&r.start_type)?;
-            if let Some(v) = r.utilize_ssl_time_data {
-                config.set_dword("UtilizeSslTimeData", v)?;
+            // Install always writes 0 here; a value that was not there before goes again.
+            match r.utilize_ssl_time_data {
+                Some(v) => config.set_dword("UtilizeSslTimeData", v)?,
+                None => config.delete_value("UtilizeSslTimeData")?,
             }
             // Names from the backup only select among the tasks Windows has in this folder.
             for name in existing.iter().filter(|n| r.enable_tasks.contains(n)) {
@@ -529,13 +556,19 @@ pub fn restore(saved: Option<&Restore>) -> Result<String, String> {
 }
 
 /// Starts W32Time and makes it pick up the restored settings and sync now. Returns what
-/// w32tm printed, for the install log.
+/// w32tm printed, for the install log; a nonzero exit is an error naming the command, its
+/// exit code and the first line it printed.
 pub fn restart_and_resync() -> Result<String, String> {
     Service::open(true)?.start()?;
     let mut transcript = vec![];
     for args in [&["/config", "/update"][..], &["/resync"][..]] {
         let (code, text) = super::os::capture_system_tool("w32tm.exe", args)?;
-        transcript.push(format!("w32tm {} (exit {code}): {text}", args.join(" ")));
+        let command = format!("w32tm {}", args.join(" "));
+        if code != 0 {
+            let first = text.lines().next().unwrap_or("").trim();
+            return Err(format!("{command} failed (exit 0x{code:08X}): {first}"));
+        }
+        transcript.push(format!("{command}: {text}"));
     }
     Ok(transcript.join("\n"))
 }
@@ -693,12 +726,26 @@ mod tests {
     }
 
     #[test]
+    fn known_names_match_regardless_of_case() {
+        // The registry's own spelling is saved, and it is not always the canonical one.
+        let r = validate(r#"{"Type":"ntp","StartType":"manual","Tasks":[{"name":"SynchronizeTime","state":"ready"},{"name":"ForceSynchronizeTime","state":"DISABLED"}]}"#).unwrap();
+        assert_eq!((r.kind.as_str(), r.start_type.as_str()), ("NTP", "Manual"));
+        assert_eq!(r.enable_tasks, vec!["SynchronizeTime"]);
+        rejected(r#"{"Type":"ntp2","StartType":"Manual"}"#, "unexpected Type");
+        rejected(
+            r#"{"Type":"NTP","StartType":"manuall"}"#,
+            "unexpected StartType",
+        );
+    }
+
+    #[test]
     fn the_powershell_fallback_accepts_a_rust_written_backup() {
         // uninstall.ps1 stays in the release for now, so it must be able to undo an install
-        // made by this program. Runs the real validator from install-security.ps1.
+        // made by this program. Runs the real validator from install-security.ps1, on the
+        // registry's own lower-case spelling, which both validators must accept.
         let b = Backup {
             saved: "2026-11-29T10:00:00.0000000Z".into(),
-            kind: Some("NTP".into()),
+            kind: Some("ntp".into()),
             ntp_server: Some("time.windows.com,0x9".into()),
             utilize_ssl_time_data: Some(1),
             start_type: "Manual".into(),
@@ -732,12 +779,14 @@ mod tests {
             ])
             .status()
             .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             status.code(),
             Some(0),
             "install-security.ps1 rejected the Rust backup"
         );
+        assert_eq!(validate(&text).unwrap().kind, "NTP");
     }
 
     #[test]

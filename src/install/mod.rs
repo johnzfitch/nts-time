@@ -3,11 +3,10 @@
 //! the same checks, the same backup file and the same scheduled task, plus an entry in
 //! Settings > Apps.
 //!
-//! Copy source: the copy is read from the file this process was started from, through a
-//! handle that keeps it from being changed, renamed or deleted while it is read. A program
-//! already running as the same user could still swap that file between the UAC prompt and
-//! that open; such a program could as easily have replaced the download before it was started,
-//! so this installer does not try to defend against it.
+//! Copy source: the copy is read from the running image's own file, not from whatever has the
+//! name it was started under: a program running as the same user could otherwise move the
+//! approved download aside and put another file in its place for the SYSTEM task to run. See
+//! `os::open_running_image`.
 //!
 //! DLL search: the linker sets DEPENDENTLOADFLAG=LOAD_LIBRARY_SEARCH_SYSTEM32 (build.rs) and
 //! main() calls SetDefaultDllDirectories, so an elevated copy started from Downloads does not
@@ -256,37 +255,34 @@ pub fn command(args: &[String]) -> i32 {
     if result.is_ok() { 0 } else { 1 }
 }
 
-/// Double-clicked in Explorer: say what installing does and offer it. The check against the
-/// time servers happens once, in the setup window, before anything is changed.
+/// Double-clicked in Explorer: say what installing does and offer it, or how the installed
+/// copy is doing. The check against the time servers happens once, in the setup window,
+/// before anything is changed.
 pub fn interactive() -> i32 {
     os::disable_quick_edit();
     let version = env!("CARGO_PKG_VERSION");
     let paths = Paths::new().ok();
-    let installed =
-        paths.as_ref().is_some_and(|p| p.exe.exists()) || task::exists().unwrap_or(false);
+    let exe_present = paths.as_ref().is_some_and(|p| p.exe.exists());
+    let entry = w32time::Key::open(UNINSTALL_KEY, false).ok();
+    // A standard account cannot read the SYSTEM task (Access is denied); an elevated one
+    // also sees a missing or disabled task.
+    let task_state = task::state();
+    let installed = exe_present || entry.is_some() || matches!(task_state, Ok(Some(_)));
     let result = if installed {
         // The installed version, not this file's: the user may have double-clicked a newer
         // download.
-        let installed_version = w32time::Key::open(UNINSTALL_KEY, false)
-            .and_then(|k| k.get_string("DisplayVersion"))
-            .ok()
-            .flatten();
+        let installed_version = entry
+            .as_ref()
+            .and_then(|k| k.get_string("DisplayVersion").ok().flatten());
         let name = match &installed_version {
             Some(v) => format!("nts-time {v}"),
             None => "nts-time".to_string(),
         };
-        // A setup that stopped part-way (and turned Windows time sync back on) leaves the
-        // program without an enabled task: say so rather than claim it keeps the clock.
-        // A standard account cannot read the SYSTEM task (Access is denied), so the signal is
-        // W32Time's Type, which anyone can read: NoSync exactly while nts-time is the time
-        // source. An elevated reader also sees a missing or disabled task.
-        let w32time_off = w32time::Key::open(w32time::PARAMETERS, false)
-            .and_then(|k| k.get_string("Type"))
-            .map(|t| t.as_deref() == Some("NoSync"))
-            .unwrap_or(true);
-        let task_off = matches!(task::state(), Ok(None) | Ok(Some(task::DISABLED)));
-        let syncing = w32time_off && !task_off;
-        if syncing {
+        // Keeping the clock takes the program, its task and Windows time sync turned off.
+        // W32Time's Type is the signal a standard account can read: NoSync exactly while
+        // nts-time is the time source. A setup that stopped part-way turns it back on.
+        let task_off = matches!(task_state, Ok(None) | Ok(Some(task::DISABLED)));
+        if exe_present && w32time::sync_is_off().unwrap_or(true) && !task_off {
             println!("{name} is installed and keeps this PC's clock accurate.");
             match paths.as_ref().and_then(|p| last_run(&p.log)) {
                 Some(run) => println!("Last sync {}: {}.", ago(&run), describe_run(&run)),
@@ -294,23 +290,25 @@ pub fn interactive() -> i32 {
                     println!("No sync has been recorded yet; the first runs within 15 minutes.")
                 }
             }
-        } else {
-            println!("{name} is only partly installed and is not keeping the clock in sync.");
-            println!(
-                "Its setup did not finish. Run setup again, or uninstall it from Settings > Apps."
-            );
-        }
-        if installed_version.as_deref().is_some_and(|v| v != version) {
-            let me = std::env::current_exe()
-                .map(|p| os::quote_arg(&p.to_string_lossy()))
-                .unwrap_or_else(|_| "nts-time.exe".into());
+            if installed_version.as_deref().is_some_and(|v| v != version) {
+                let me = std::env::current_exe()
+                    .map(|p| os::quote_arg(&p.to_string_lossy()))
+                    .unwrap_or_else(|_| "nts-time.exe".into());
+                println!();
+                println!("This file is version {version}. To switch to it, run in a terminal:");
+                println!("  {me} install");
+            }
             println!();
-            println!("This file is version {version}. To switch to it, run in a terminal:");
-            println!("  {me} install");
+            println!("{UNINSTALL_HINT}");
+            Some(0)
+        } else {
+            println!("{name} is only partly installed and is not keeping the clock in sync:");
+            println!("its setup did not finish. Running setup again repairs it.");
+            println!();
+            println!("{UNINSTALL_HINT}");
+            println!();
+            offer_setup("Run setup again now?")
         }
-        println!();
-        println!("{UNINSTALL_HINT}");
-        0
     } else {
         println!("nts-time {version}");
         println!("Keeps this PC's clock accurate using authenticated time servers (NTS).");
@@ -325,33 +323,42 @@ pub fn interactive() -> i32 {
         );
         println!("  - add nts-time to Settings > Apps, where you can uninstall it");
         println!();
-        if !os::confirm("Install nts-time now?") {
-            println!("Nothing was installed.");
-            0
-        } else if os::is_elevated() {
-            println!();
-            let opts = InstallOptions {
-                servers: None,
-                interval_minutes: 15,
-            };
-            if install(&opts).is_ok() { 0 } else { 1 }
-        } else {
-            println!(
-                "Windows will ask for administrator approval; setup continues in a new window."
-            );
-            match os::relaunch_elevated(&["install".to_string()], false) {
-                // The setup window takes over from here; this one closes.
-                Ok(_) => return 0,
-                Err(e) => {
-                    println!();
-                    println!("Not installed: {e}.");
-                    1
-                }
-            }
-        }
+        offer_setup("Install nts-time now?")
     };
-    os::pause_if_own_console();
-    result
+    match result {
+        Some(code) => {
+            os::pause_if_own_console();
+            code
+        }
+        // The setup window took over; this one closes.
+        None => 0,
+    }
+}
+
+/// Asks, then runs setup in this window (already elevated) or in an elevated one. `None`
+/// when the elevated window has taken over.
+fn offer_setup(question: &str) -> Option<i32> {
+    if !os::confirm(question) {
+        println!("Nothing was changed.");
+        return Some(0);
+    }
+    if os::is_elevated() {
+        println!();
+        let opts = InstallOptions {
+            servers: None,
+            interval_minutes: 15,
+        };
+        return Some(if install(&opts).is_ok() { 0 } else { 1 });
+    }
+    println!("Windows will ask for administrator approval; setup continues in a new window.");
+    match os::relaunch_elevated(&["install".to_string()], false) {
+        Ok(_) => None,
+        Err(e) => {
+            println!();
+            println!("Setup did not run: {e}.");
+            Some(1)
+        }
+    }
 }
 
 fn install(opts: &InstallOptions) -> Result<(), String> {
@@ -408,12 +415,25 @@ fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), String> {
         env!("CARGO_PKG_VERSION"),
         source.display()
     ));
-    install_steps(opts, &p, &source, &cfg, log)
+    install_steps(opts, &p, &checker, &source, &cfg, log)
+}
+
+/// Test builds only (`cargo build --features fault-injection`): fails the step named in
+/// NTS_TIME_FAIL_AT, so CI can check what a failure at that point leaves behind. A release
+/// build has no such hook.
+pub fn fail_point(name: &str) -> Result<(), String> {
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("NTS_TIME_FAIL_AT").is_ok_and(|v| v == name) {
+        return Err(format!("injected failure at {name}"));
+    }
+    let _ = name;
+    Ok(())
 }
 
 fn install_steps(
     opts: &InstallOptions,
     p: &Paths,
+    checker: &Checker,
     source: &Path,
     cfg: &crate::Config,
     log: &mut Log,
@@ -443,106 +463,135 @@ fn install_steps(
     log.end(&check_summary(&run));
 
     // A reinstall: the scheduled run must neither start nor be cut off while the program is
-    // replaced. Registering the task below turns it back on; if a step before that fails, the
-    // previous install's task is turned back on instead, so it keeps the clock in sync.
-    let had_task = task::exists()?;
-    quiesce_task(log)?;
-    if let Err(e) = install_files(source, p, log) {
+    // replaced. Up to the registration of the new task (which is registered turned off),
+    // Windows' time settings are not touched, and a failure turns the previous
+    // installation's task back on if it was on, so it goes on keeping the clock.
+    let was_on = quiesce_task(log)?;
+    let prepared =
+        prepare_files(p, checker, source, log).and_then(|()| register_task(opts, p, log));
+    if let Err(e) = prepared {
         if log.open {
             log.end("failed");
         }
-        if had_task && let Err(e) = task::set_enabled(task::FOLDER, task::NAME, true) {
-            log.detail(&format!("could not re-enable the previous task: {e}"));
+        if was_on && let Err(e) = task::set_enabled(task::FOLDER, task::NAME, true) {
+            log.detail(&format!("could not turn the previous task back on: {e}"));
         }
         return Err(e);
     }
 
     // From here a failure must not leave the PC with no time sync at all.
-    if let Err(e) = switch_to_nts_time(opts, p, log) {
+    if let Err(e) = switch_to_nts_time(log) {
         if log.open {
             log.end("failed");
         }
-        let put_back = put_windows_sync_back(p, log);
+        let put_back = put_windows_sync_back(p, checker, log);
         return Err(format!("{e}. {put_back}"));
     }
-
-    // First real run now, and show its result. Everything is in place already, so a problem
-    // here is reported, not treated as a failed setup: the task runs again on schedule.
-    log.begin_showing(
-        "Running the first sync",
-        "Running the first sync (this can take a few minutes)",
-    );
-    let first_started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let result = match task::run_and_wait(Duration::from_secs(6 * 60)) {
-        Ok(r) => r,
-        Err(e) => {
-            log.detail(&format!("first run: {e}"));
-            log.end("could not start it now; it runs at the next scheduled time");
-            return Ok(());
-        }
-    };
-    log.detail(&format!("first run: LastTaskResult={result}"));
-    // Only this run's line: an older one may be there from an earlier install.
-    let run = last_run(&p.log).filter(|v| v["started_unix"].as_f64() >= Some(first_started - 5.0));
-    if let Some(v) = &run {
-        log.detail(&format!("action: {}", v["action"].as_str().unwrap_or("")));
-        log.detail(&format!(
-            "selection: {}",
-            v["selection"]["reason"].as_str().unwrap_or("")
-        ));
-    }
-    match run {
-        Some(v) => log.end(&describe_run(&v)),
-        None => log.end(&format!(
-            "finished with result {result}; it runs again at the next scheduled time"
-        )),
-    }
-    Ok(())
+    first_sync(p, checker, log)
 }
 
-/// Copies the program, backs up W32Time once and adds the Settings > Apps entry.
-fn install_files(source: &Path, p: &Paths, log: &mut Log) -> Result<(), String> {
+/// Backs up W32Time once, copies the program and adds the Settings > Apps entry.
+fn prepare_files(p: &Paths, checker: &Checker, source: &Path, log: &mut Log) -> Result<(), String> {
+    // The original W32Time settings first: they are what any later failure, and uninstall,
+    // put back. Saved once, so a reinstall never overwrites the real originals; an existing
+    // copy must be one uninstall can use.
+    log.begin("Backing up Windows time settings");
+    match read_backup(checker, p) {
+        Ok(Some(_)) => {
+            log.detail(&format!("keeping existing backup {}", p.backup.display()));
+            log.end("already backed up");
+        }
+        Ok(None) => {
+            save_backup(p)?;
+            log.detail(&format!("saved W32Time settings to {}", p.backup.display()));
+            log.end("done");
+        }
+        // Windows time sync is still on, so the settings in force are still the originals:
+        // the unusable copy (left by an interrupted setup, say) is set aside and they are
+        // saved again.
+        Err(e) if !w32time::sync_is_off()? => {
+            let aside = p.data_dir.join(format!(
+                "w32time-backup.damaged-{}.json",
+                compact_timestamp(SystemTime::now())
+            ));
+            std::fs::rename(&p.backup, &aside)
+                .map_err(|e| format!("{}: {e}", p.backup.display()))?;
+            log.detail(&format!(
+                "unusable backup ({e}) moved to {}",
+                aside.display()
+            ));
+            save_backup(p)?;
+            log.end("done (an unusable earlier copy was set aside)");
+        }
+        Err(e) => {
+            return Err(format!(
+                "the saved copy of Windows' time settings cannot be used ({e}). To go back to Windows' own time sync, rename {} and uninstall nts-time from Settings > Apps: Windows' default time settings are then set",
+                p.backup.display()
+            ));
+        }
+    }
+
     log.begin("Copying nts-time to Program Files");
     copy_program(source, &p.exe)?;
     let size = std::fs::metadata(&p.exe).map(|m| m.len()).unwrap_or(0);
     log.detail(&format!("installed {} ({} bytes)", p.exe.display(), size));
     log.end("done");
 
-    // Save the original W32Time settings once, so a reinstall never overwrites the real originals.
-    log.begin("Backing up Windows time settings");
-    if p.backup.exists() {
-        log.detail(&format!("keeping existing backup {}", p.backup.display()));
-        log.end("already backed up");
-    } else {
-        let backup = w32time::capture(utc_timestamp(SystemTime::now()))?;
-        let json = serde_json::to_string_pretty(&backup).expect("serialize backup");
-        let mut f = crate::open_output(&p.backup, true)
-            .map_err(|e| format!("{}: {e}", p.backup.display()))?;
-        f.write_all(json.as_bytes())
-            .map_err(|e| format!("{}: {e}", p.backup.display()))?;
-        log.detail(&format!("saved W32Time settings to {}", p.backup.display()));
-        log.end("done");
-    }
-
     // Before Windows time sync is turned off, so that from here on there is always an entry to
-    // uninstall from, and the backup it restores from already exists.
+    // uninstall from.
     log.begin("Adding nts-time to Settings > Apps");
     write_uninstall_entry(p, size)?;
     log.end("done");
     Ok(())
 }
 
-/// Turns off W32Time's sync and registers the task that replaces it.
-fn switch_to_nts_time(opts: &InstallOptions, p: &Paths, log: &mut Log) -> Result<(), String> {
-    log.begin("Turning off Windows time sync");
-    w32time::disable_windows_sync()?;
-    log.detail(
-        "W32Time: Type=NoSync, Secure Time Seeding off, Time Synchronization tasks disabled",
-    );
-    log.end("done");
+/// The W32Time backup, read once through the handle it was checked on, and validated. `None`
+/// when there is none.
+fn read_backup(checker: &Checker, p: &Paths) -> Result<Option<w32time::Restore>, String> {
+    let Some(bytes) = checker.read_trusted_file(&p.backup, w32time::MAX_BACKUP_BYTES)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{} is not UTF-8 text", p.backup.display()))?;
+    w32time::validate(&text).map(Some)
+}
 
+/// Captures the current W32Time settings and publishes them as the backup only when complete
+/// and acceptable to uninstall: written to a new file, checked, flushed, then renamed into
+/// place, never over an existing backup.
+fn save_backup(p: &Paths) -> Result<(), String> {
+    let backup = w32time::capture(utc_timestamp(SystemTime::now()))?;
+    let json = serde_json::to_string_pretty(&backup).expect("serialize backup");
+    if json.len() as u64 > w32time::MAX_BACKUP_BYTES {
+        return Err("Windows' time settings are too large to back up; nothing was changed".into());
+    }
+    w32time::validate(&json).map_err(|e| {
+        format!("Windows' time settings hold a value nts-time could not put back later ({e}); nothing was changed")
+    })?;
+    let staged = acl::sibling(&p.backup, ".new");
+    // A leftover from an interrupted install passed the tree check, so it can go.
+    if staged.exists() {
+        std::fs::remove_file(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+    }
+    {
+        let mut f =
+            crate::open_output(&staged, true).map_err(|e| format!("{}: {e}", staged.display()))?;
+        f.write_all(json.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("{}: {e}", staged.display()))?;
+    }
+    let (from, to) = (wide(&staged), wide(&p.backup));
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == FALSE {
+        let e = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("cannot save {}: {e}", p.backup.display()));
+    }
+    Ok(())
+}
+
+/// Registers the task that replaces W32Time's sync, turned off: it is turned on only once
+/// Windows time sync is off.
+fn register_task(opts: &InstallOptions, p: &Paths, log: &mut Log) -> Result<(), String> {
     let mut arguments = format!("--apply --log {}", os::quote_arg(&p.log.to_string_lossy()));
     if let Some(s) = &opts.servers {
         arguments.push_str(&format!(" --servers \"{s}\""));
@@ -554,17 +603,17 @@ fn switch_to_nts_time(opts: &InstallOptions, p: &Paths, log: &mut Log) -> Result
     log.begin(&format!(
         "Scheduling nts-time to run at startup and {every}"
     ));
+    fail_point("register")?;
     let start = utc_task_boundary(SystemTime::now() + Duration::from_secs(60));
     task::register(&task::definition(
         &p.exe.to_string_lossy(),
         &arguments,
         opts.interval_minutes,
         &start,
+        false,
     ))?;
-    // A reinstall disabled the existing task; do not rely on re-registering to enable it.
-    task::set_enabled(task::FOLDER, task::NAME, true)?;
     log.detail(&format!(
-        "registered task {}\\{} (every {} min and at boot)",
+        "registered task {}\\{} (every {} min and at boot), not yet enabled",
         task::FOLDER,
         task::NAME,
         opts.interval_minutes
@@ -573,13 +622,91 @@ fn switch_to_nts_time(opts: &InstallOptions, p: &Paths, log: &mut Log) -> Result
     Ok(())
 }
 
-/// After a failed switch: restores W32Time from the backup, as uninstall would. Returns a
-/// sentence for the user saying whether that worked.
-fn put_windows_sync_back(p: &Paths, log: &mut Log) -> String {
+/// Turns off W32Time's sync and turns on the task that replaces it.
+fn switch_to_nts_time(log: &mut Log) -> Result<(), String> {
+    log.begin("Turning off Windows time sync");
+    w32time::disable_windows_sync()?;
+    log.detail(
+        "W32Time: Type=NoSync, Secure Time Seeding off, Time Synchronization tasks disabled",
+    );
+    fail_point("enable")?;
+    task::set_enabled(task::FOLDER, task::NAME, true)?;
+    log.detail("enabled task \\nts-time\\Sync");
+    log.end("done");
+    Ok(())
+}
+
+/// The first real run, now, and its result. A run that ends with a safety refusal (the
+/// servers did not agree, say) or is still going is reported and setup succeeds: the task
+/// runs again on schedule. A task that could not run nts-time at all would leave the PC
+/// with no time sync, so setup turns Windows time sync back on and fails.
+fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<(), String> {
+    log.begin_showing(
+        "Running the first sync",
+        "Running the first sync (this can take a few minutes)",
+    );
+    // Only what this run appends counts: earlier lines may be there from an earlier install.
+    let offset = std::fs::metadata(&p.log).map_or(0, |m| m.len());
+    let outcome = match fail_point("first-run") {
+        // Stands in for a task whose program cannot be started (file not found).
+        Err(_) => Ok(task::RunOutcome::Finished(0x8007_0002_u32 as i32)),
+        Ok(()) => task::run_and_wait(Duration::from_secs(6 * 60)),
+    };
+    let failure = match outcome {
+        Err(e) => e,
+        Ok(task::RunOutcome::StillRunning) => {
+            log.detail("first run: still running after 6 minutes");
+            log.end("not finished yet; it goes on in the background and records its result");
+            return Ok(());
+        }
+        Ok(task::RunOutcome::Finished(result)) => {
+            log.detail(&format!("first run: LastTaskResult=0x{result:08X}"));
+            let mut record = run_since(&p.log, offset);
+            for _ in 0..10 {
+                if record.is_some() || matches!(result, 0..=3) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                record = run_since(&p.log, offset);
+            }
+            match record {
+                Some(v) => {
+                    log.detail(&format!("action: {}", v["action"].as_str().unwrap_or("")));
+                    log.detail(&format!(
+                        "selection: {}",
+                        v["selection"]["reason"].as_str().unwrap_or("")
+                    ));
+                    log.end(&describe_run(&v));
+                    return Ok(());
+                }
+                // nts-time ran (its own exit codes) but recorded nothing, or the scheduler
+                // has not reported yet: not proof that the task cannot run.
+                None if matches!(result, 0..=3) || task::is_scheduler_status(result) => {
+                    log.end("finished without recording a result; it runs again at the next scheduled time");
+                    return Ok(());
+                }
+                None => {
+                    format!("the scheduled task could not run nts-time (result 0x{result:08X})")
+                }
+            }
+        }
+    };
+    log.detail(&format!("first run: {failure}"));
+    log.end("failed");
+    let put_back = put_windows_sync_back(p, checker, log);
+    Err(format!("{failure}. {put_back}"))
+}
+
+/// After a failure once the switch has begun: turns nts-time's task off and restores W32Time
+/// from the backup, as uninstall would. Returns a sentence for the user saying whether that
+/// worked.
+fn put_windows_sync_back(p: &Paths, checker: &Checker, log: &mut Log) -> String {
     log.begin("Turning Windows time sync back on");
-    let restored = std::fs::read_to_string(&p.backup)
-        .map_err(|e| format!("{}: {e}", p.backup.display()))
-        .and_then(|text| w32time::validate(&text))
+    if let Err(e) = task::set_enabled(task::FOLDER, task::NAME, false) {
+        log.detail(&format!("could not turn the task off: {e}"));
+    }
+    let restored = read_backup(checker, p)
+        .and_then(|b| b.ok_or_else(|| format!("{} is missing", p.backup.display())))
         .and_then(|backup| w32time::restore(Some(&backup)));
     match restored {
         Ok(summary) => {
@@ -600,12 +727,30 @@ fn put_windows_sync_back(p: &Paths, log: &mut Log) -> String {
 
 /// Before the program is replaced or removed: no new scheduled run may start, and one that is
 /// running is allowed to finish. A run that is slewing holds the clock rate off nominal until
-/// it ends (at most five minutes), so it is stopped only as a last resort.
-fn quiesce_task(log: &mut Log) -> Result<(), String> {
-    if !task::exists()? {
-        return Ok(());
-    }
+/// it ends (at most five minutes), so it is stopped only as a last resort, and the rate is
+/// then put back here, since the stopped run could not do it.
+///
+/// Returns whether the task existed and was on; it is off now. If waiting fails, a task that
+/// was on is turned back on, so the PC is not left without a time source.
+fn quiesce_task(log: &mut Log) -> Result<bool, String> {
+    let was_on = match task::state()? {
+        None => return Ok(false),
+        Some(state) => state != task::DISABLED,
+    };
     task::set_enabled(task::FOLDER, task::NAME, false)?;
+    let waited = wait_for_current_run(log);
+    if let Err(e) = &waited {
+        if log.open {
+            log.end("failed");
+        }
+        if was_on && let Err(e2) = task::set_enabled(task::FOLDER, task::NAME, true) {
+            log.detail(&format!("could not turn the task back on after {e}: {e2}"));
+        }
+    }
+    waited.map(|()| was_on)
+}
+
+fn wait_for_current_run(log: &mut Log) -> Result<(), String> {
     if task::state()? != Some(task::RUNNING) {
         return Ok(());
     }
@@ -617,11 +762,21 @@ fn quiesce_task(log: &mut Log) -> Result<(), String> {
     while task::state()? == Some(task::RUNNING) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(2));
     }
-    if task::state()? == Some(task::RUNNING) {
-        task::stop()?;
-        log.end("stopped it");
-    } else {
+    if task::state()? != Some(task::RUNNING) {
         log.end("done");
+        return Ok(());
+    }
+    task::stop()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while task::state()? == Some(task::RUNNING) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if task::state()? == Some(task::RUNNING) {
+        return Err("the running sync did not stop; try again in a few minutes".into());
+    }
+    match crate::clock::prepare() {
+        Ok(()) => log.end("stopped it and reset the clock rate"),
+        Err(e) => log.end(&format!("stopped it; could not reset the clock rate ({e})")),
     }
     Ok(())
 }
@@ -736,21 +891,16 @@ fn ago(v: &serde_json::Value) -> String {
 }
 
 /// Copies this program into place through a new file and a rename, so a failed copy never
-/// leaves a half-written program for the SYSTEM task to run. Reinstalling from the installed
-/// copy itself (to change options) keeps the file as it is.
+/// leaves a half-written program for the SYSTEM task to run. The bytes come from the running
+/// image itself (see `os::open_running_image`), never from whatever now has its name.
+/// Reinstalling from the installed copy itself (to change options) keeps the file as it is.
 fn copy_program(source: &Path, target: &Path) -> Result<(), String> {
     if os::same_path(source, target) {
         return Ok(());
     }
-    // Others may read the file meanwhile, but not change, rename or delete it.
     let bytes = {
         use std::io::Read;
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-            .open(source)
-            .map_err(|e| format!("{}: {e}", source.display()))?;
+        let mut f = os::open_running_image()?;
         let mut bytes = vec![];
         f.read_to_end(&mut bytes)
             .map_err(|e| format!("{}: {e}", source.display()))?;
@@ -793,7 +943,10 @@ fn write_uninstall_entry(p: &Paths, size: u64) -> Result<(), String> {
     key.set_string("DisplayIcon", &format!("{exe},0"))?;
     key.set_string("InstallLocation", &p.bin_dir.to_string_lossy())?;
     key.set_string("UninstallString", &format!("\"{exe}\" uninstall"))?;
-    key.set_string("QuietUninstallString", &format!("\"{exe}\" uninstall"))?;
+    // No unattended form: uninstall can need an elevation prompt and waits for Enter in a
+    // window of its own, which a deployment tool would wait on for ever. An earlier version
+    // advertised one.
+    key.delete_value("QuietUninstallString")?;
     key.set_string("URLInfoAbout", REPOSITORY)?;
     key.set_string("HelpLink", REPOSITORY)?;
     key.set_dword("NoModify", 1)?;
@@ -802,10 +955,40 @@ fn write_uninstall_entry(p: &Paths, size: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// runs.jsonl gets a line per run and is never trimmed: read only this much of it.
+const LOG_WINDOW: u64 = 64 * 1024;
+
+/// Complete lines of `log` from byte `from` on, at most `LOG_WINDOW` bytes of them.
+fn log_lines(log: &Path, from: u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(log) else {
+        return vec![];
+    };
+    let mut bytes = vec![];
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(LOG_WINDOW).read_to_end(&mut bytes).is_err()
+    {
+        return vec![];
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    // A line still being written has no newline yet.
+    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+    complete.lines().map(str::to_string).collect()
+}
+
 /// The newest line of runs.jsonl.
 fn last_run(log: &Path) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(log).ok()?;
-    serde_json::from_str(text.lines().last()?).ok()
+    let len = std::fs::metadata(log).ok()?.len();
+    log_lines(log, len.saturating_sub(LOG_WINDOW))
+        .iter()
+        .rev()
+        .find_map(|l| serde_json::from_str(l).ok())
+}
+
+/// The first line runs.jsonl got after it was `offset` bytes long.
+fn run_since(log: &Path, offset: u64) -> Option<serde_json::Value> {
+    log_lines(log, offset)
+        .iter()
+        .find_map(|l| serde_json::from_str(l).ok())
 }
 
 fn uninstall() -> Result<(), String> {
@@ -818,7 +1001,8 @@ fn uninstall() -> Result<(), String> {
     }
     println!();
     match &result {
-        Ok(()) => {
+        Ok(false) => log.say("nts-time is not installed on this PC; nothing was changed."),
+        Ok(true) => {
             log.say("nts-time is uninstalled. Windows keeps the clock in sync again.");
             if let Ok(p) = Paths::new()
                 && p.data_dir.is_dir()
@@ -833,62 +1017,76 @@ fn uninstall() -> Result<(), String> {
             "Uninstall stopped: {e}\nRun it again from Settings > Apps once the problem is fixed."
         )),
     }
-    result
+    result.map(|_| ())
 }
 
-fn uninstall_steps(log: &mut Log) -> Result<(), String> {
+/// Returns false when there was nothing to uninstall.
+fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
     let p = Paths::new()?;
     let checker = Checker::default();
 
     // Check everything this reads or deletes before it changes anything. Any user can create
     // %ProgramData%\nts-time on a machine where nts-time was never installed, and the backup
-    // in it decides which time server and service settings are written back below.
+    // in it decides which time server and service settings are written back below; it is
+    // checked and read through one handle.
     checker.assert_trusted_item(&p.bin_dir, true)?;
     checker.assert_trusted_item(&p.exe, false)?;
     checker.assert_trusted_item(&p.data_dir, true)?;
-    checker.assert_trusted_item(&p.backup, false)?;
-    let restore = if p.backup.exists() {
-        let len = std::fs::metadata(&p.backup)
-            .map_err(|e| format!("{}: {e}", p.backup.display()))?
-            .len();
-        if len > w32time::MAX_BACKUP_BYTES {
-            return Err(format!("Refusing oversized backup: {}", p.backup.display()));
-        }
-        let text = std::fs::read_to_string(&p.backup)
-            .map_err(|e| format!("{}: {e}", p.backup.display()))?;
-        Some(w32time::validate(&text)?)
-    } else {
-        None
-    };
+    let backup = read_backup(&checker, &p)?;
+    let had_task = task::exists()?;
+    let had_entry = w32time::Key::open(UNINSTALL_KEY, false).is_ok();
+    // An uninstall that already finished, run again (from the download, say), or one on a PC
+    // where nts-time never ran: nothing of nts-time is left to undo.
+    if backup.is_none() && !had_task && !had_entry && !p.exe.exists() {
+        return Ok(false);
+    }
     // Logging is optional here: an untrusted install.log is skipped, never written through.
     if p.data_dir.is_dir() && checker.assert_trusted_item(&p.install_log, false).is_ok() {
         log.file = crate::open_output(&p.install_log, false).ok();
         log.detail(&format!("nts-time {} uninstall", env!("CARGO_PKG_VERSION")));
     }
 
-    if task::exists()? {
-        quiesce_task(log)?;
+    // Without a backup, Windows' defaults are written only while Windows time sync is off.
+    // Otherwise it is on already (an earlier uninstall got that far, or setup put it back),
+    // and its settings are the user's own.
+    let w32time_off = w32time::sync_is_off()?;
+    let defaults_needed = backup.is_none() && w32time_off;
+    // nts-time was the time source: its task on and Windows time sync off.
+    let was_in_charge = quiesce_task(log)? && w32time_off;
+    // Windows' time settings before nts-time's task goes: if they cannot be written back,
+    // nts-time is turned on again, so the PC keeps a time source and uninstall can simply
+    // be run again.
+    log.begin("Restoring Windows time settings");
+    if backup.is_none() && !defaults_needed {
+        log.end("not needed; Windows time sync is already on");
+    } else {
+        match w32time::restore(backup.as_ref()) {
+            Ok(summary) => {
+                log.detail(&summary);
+                if backup.is_some() {
+                    let stamp = compact_timestamp(SystemTime::now());
+                    let renamed = p
+                        .data_dir
+                        .join(format!("w32time-backup.restored-{stamp}.json"));
+                    std::fs::rename(&p.backup, &renamed)
+                        .map_err(|e| format!("{}: {e}", p.backup.display()))?;
+                    log.end("done");
+                } else {
+                    log.end("no saved settings found, so Windows' defaults were set");
+                }
+            }
+            Err(e) => {
+                log.end("failed");
+                return Err(format!("{e}. {}", keep_nts_time(was_in_charge, log)));
+            }
+        }
+    }
+
+    if had_task {
         log.begin("Removing the scheduled task");
         task::delete()?;
         log.detail("removed task \\nts-time\\Sync");
         log.end("done");
-    }
-
-    // W32Time first: if restoring fails, the program and its Settings > Apps entry are still
-    // there, so the uninstall can simply be run again.
-    log.begin("Restoring Windows time settings");
-    let summary = w32time::restore(restore.as_ref())?;
-    if restore.is_some() {
-        let stamp = compact_timestamp(SystemTime::now());
-        let renamed = p
-            .data_dir
-            .join(format!("w32time-backup.restored-{stamp}.json"));
-        std::fs::rename(&p.backup, &renamed).map_err(|e| format!("{}: {e}", p.backup.display()))?;
-        log.detail(&summary);
-        log.end("done");
-    } else {
-        log.detail(&summary);
-        log.end("no saved settings found, so Windows' defaults were set");
     }
 
     log.begin("Removing nts-time from Settings > Apps");
@@ -919,7 +1117,27 @@ fn uninstall_steps(log: &mut Log) -> Result<(), String> {
             p.bin_dir.display()
         )),
     }
-    Ok(())
+    Ok(true)
+}
+
+/// After Windows' time settings could not be written back: if nts-time was the time source,
+/// puts it back in charge (W32Time's sync off again, the task on), since the restore may
+/// have stopped part-way. Returns a sentence for the user.
+fn keep_nts_time(was_in_charge: bool, log: &mut Log) -> String {
+    if !was_in_charge {
+        return "Windows' time settings may be only partly restored".into();
+    }
+    match w32time::disable_windows_sync()
+        .and_then(|()| task::set_enabled(task::FOLDER, task::NAME, true))
+    {
+        Ok(()) => "nts-time was left installed and keeps the clock in sync".into(),
+        Err(e) => {
+            log.detail(&format!("could not turn nts-time back on: {e}"));
+            format!(
+                "nts-time could not be turned back on either ({e}), so this PC may have no time sync"
+            )
+        }
+    }
 }
 
 /// Removes nts-time.exe and, when nothing else is in it, its directory. Returns the outcome.
@@ -1101,6 +1319,31 @@ mod tests {
             ago(&serde_json::json!({"started_unix": now - 7_300.0})),
             "2 hours ago"
         );
+    }
+
+    #[test]
+    fn only_the_runs_log_lines_that_matter_are_read() {
+        let path =
+            std::env::temp_dir().join(format!("nts-time-runs-test-{}.jsonl", std::process::id()));
+        let line = |n: u32| format!("{{\"n\":{n},\"pad\":\"{}\"}}\n", "x".repeat(200));
+        let mut text = String::new();
+        for n in 0..1000 {
+            text.push_str(&line(n));
+        }
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(last_run(&path).unwrap()["n"], 999);
+        // What a new run appends, not an older line.
+        let offset = text.len() as u64;
+        assert!(run_since(&path, offset).is_none());
+        let mut more = text.clone();
+        more.push_str(&line(1000));
+        // A line still being written does not count yet.
+        more.push_str("{\"n\":10");
+        std::fs::write(&path, &more).unwrap();
+        assert_eq!(run_since(&path, offset).unwrap()["n"], 1000);
+        assert_eq!(last_run(&path).unwrap()["n"], 1000);
+        let _ = std::fs::remove_file(&path);
+        assert!(last_run(&path).is_none());
     }
 
     #[test]

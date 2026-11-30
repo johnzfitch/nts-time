@@ -65,6 +65,9 @@ if ($restore) {
     Set-Service W32Time -StartupType $restore.StartType
     if ($null -ne $restore.UtilizeSslTimeData) {
         Set-ItemProperty $w32Config -Name UtilizeSslTimeData -Type DWord -Value $restore.UtilizeSslTimeData
+    } else {
+        # Install always writes 0; a value that was not there before goes again.
+        Remove-ItemProperty $w32Config -Name UtilizeSslTimeData -ErrorAction SilentlyContinue
     }
     # Names from the backup only select among the tasks Windows has in this folder.
     Get-ScheduledTask -TaskPath $w32Tasks | Where-Object { $_.TaskName -in $restore.EnableTasks } |

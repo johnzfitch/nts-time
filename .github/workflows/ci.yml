@@ -62,11 +62,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "::warning::dry run exited $LASTEXITCODE (network may be restricted on runners)" }
           exit 0
 
-      # The runner is disposable and elevated: install, reinstall, uninstall with the installed
-      # copy, reinstall, and uninstall with the PowerShell fallback, checking each state.
+      # A second build whose installer steps can be made to fail (NTS_TIME_FAIL_AT), for the
+      # failure paths of the end-to-end test. Never packaged.
+      - name: Build with fault injection (tests only)
+        run: cargo build --release --locked --features fault-injection --target-dir target/faults
+
+      # The runner is disposable and elevated: first a failure at each risky step of install
+      # and uninstall (each must leave a working time source), then install, reinstall,
+      # uninstall with the installed copy, uninstall again, reinstall, and uninstall with the
+      # PowerShell fallback, checking each state.
       - name: Self-install end-to-end (changes this runner)
         shell: pwsh
-        run: .\tests\self-install.e2e.ps1 -Exe target\release\nts-time.exe
+        run: .\tests\self-install.e2e.ps1 -Exe target\release\nts-time.exe -FaultExe target\faults\release\nts-time.exe
 
       - name: Package
         shell: pwsh

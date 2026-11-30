@@ -11,12 +11,12 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FALSE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FALSE, GENERIC_READ, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce,
@@ -28,8 +28,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
-    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
+    GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 
 /// SYSTEM, Administrators, and Windows TrustedInstaller. Program Files normally inherits a
@@ -279,6 +280,14 @@ impl Drop for Handle {
         unsafe { CloseHandle(self.0) };
     }
 }
+impl Handle {
+    fn into_file(self) -> std::fs::File {
+        use std::os::windows::io::FromRawHandle;
+        let h = self.0;
+        std::mem::forget(self);
+        unsafe { std::fs::File::from_raw_handle(h) }
+    }
+}
 
 fn not_found(code: u32) -> bool {
     code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
@@ -287,16 +296,33 @@ fn not_found(code: u32) -> bool {
 /// What an existing item is, read from one handle opened without following a reparse point.
 struct Item {
     attributes: u32,
+    size: u64,
     security: SecurityInfo,
 }
 
 fn open_item(path: &Path) -> Result<Option<Item>, String> {
+    Ok(open_handle(
+        path,
+        READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )?
+    .map(|(_, item)| item))
+}
+
+/// Opens an existing item without following a reparse point and reads what it is from that
+/// handle. Leaving FILE_SHARE_DELETE out of `share` keeps it from being renamed, replaced or
+/// deleted while the handle is open; leaving FILE_SHARE_WRITE out keeps it from being written.
+fn open_handle(
+    path: &Path,
+    access: u32,
+    share: FILE_SHARE_MODE,
+) -> Result<Option<(Handle, Item)>, String> {
     let name = wide(path);
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            access | READ_CONTROL,
+            share,
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -335,10 +361,12 @@ fn open_item(path: &Path) -> Result<Option<Item>, String> {
     }
     let security = unsafe { describe(sd) };
     unsafe { LocalFree(sd) };
-    Ok(Some(Item {
+    let item = Item {
         attributes: info.dwFileAttributes,
+        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
         security: security.map_err(|e| format!("{}: {e}", path.display()))?,
-    }))
+    };
+    Ok(Some((handle, item)))
 }
 
 /// The installer's view of the file system: the same checks with a configurable trust list,
@@ -387,6 +415,12 @@ impl Checker {
         let Some(item) = open_item(path)? else {
             return Ok(());
         };
+        self.check(path, &item, directory)
+    }
+
+    /// The decision for an item already opened: not a reparse point, the expected kind, a
+    /// trusted owner and no untrusted writer.
+    fn check(&self, path: &Path, item: &Item, directory: bool) -> Result<(), String> {
         if item.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(format!(
                 "Refusing reparse point in installation path: {}",
@@ -446,12 +480,18 @@ impl Checker {
     }
 
     /// Creates the directory with the protected DACL, or replaces the DACL and owner of an
-    /// existing one that passed the checks, then checks the whole tree again.
+    /// existing one, then checks the whole tree again. An existing directory is checked and
+    /// changed through one handle that keeps it from being renamed or replaced meanwhile, so
+    /// the security that is replaced is the security that was checked.
     pub fn initialize_protected_directory(&self, path: &Path) -> Result<(), String> {
-        self.assert_trusted_item(path, true)?;
+        self.assert_no_reparse_point(path)?;
         let descriptor = Descriptor::from_sddl(PROTECTED_DIR_SDDL)?;
         let name = wide(path);
-        match open_item(path)? {
+        match open_handle(
+            path,
+            WRITE_DAC | WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )? {
             None => {
                 // Created with its final DACL in one step. Fails if another process created
                 // the path after the check above: fail closed instead of adopting it.
@@ -462,7 +502,8 @@ impl Checker {
                     }));
                 }
             }
-            Some(_) => {
+            Some((handle, item)) => {
+                self.check(path, &item, true)?;
                 let info = descriptor.0;
                 let mut owner: PSID = std::ptr::null_mut();
                 let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -471,11 +512,11 @@ impl Checker {
                     GetSecurityDescriptorOwner(info, &mut owner, &mut defaulted);
                     GetSecurityDescriptorDacl(info, &mut present, &mut dacl, &mut defaulted);
                 }
-                // By name, like Set-Acl, so inheritable rules propagate to existing children
-                // (all of which were checked by the caller before this point).
+                // Inheritable rules propagate to existing children, as with Set-Acl (all of
+                // them were checked by the caller before this point).
                 let code = unsafe {
-                    SetNamedSecurityInfoW(
-                        name.as_ptr(),
+                    SetSecurityInfo(
+                        handle.0,
                         SE_FILE_OBJECT,
                         OWNER_SECURITY_INFORMATION
                             | DACL_SECURITY_INFORMATION
@@ -487,13 +528,52 @@ impl Checker {
                     )
                 };
                 if code != 0 {
-                    return Err(win_error("SetNamedSecurityInfo", path, code));
+                    return Err(win_error("SetSecurityInfo", path, code));
                 }
             }
         }
         // Contents too: until the DACL lands, a directory just created under %ProgramData%
         // inherits rules that let any user add files to it, and such a file keeps its owner.
         self.assert_trusted_tree(path)
+    }
+}
+
+impl Checker {
+    /// Reads a small file the installer acts on (the W32Time backup) through one handle, so
+    /// the file that is checked is the file that is read: while it is open nobody can write,
+    /// rename or replace it. Its directory is checked and held the same way first, so the
+    /// path cannot be redirected in between. A missing directory or file is `None`.
+    pub fn read_trusted_file(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read;
+        self.assert_no_reparse_point(path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+        let Some((_dir, dir_item)) = open_handle(parent, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?
+        else {
+            return Ok(None);
+        };
+        self.check(parent, &dir_item, true)?;
+        let Some((file, item)) = open_handle(path, GENERIC_READ, FILE_SHARE_READ)? else {
+            return Ok(None);
+        };
+        self.check(path, &item, false)?;
+        if item.size > max_bytes {
+            return Err(format!("Refusing oversized file: {}", path.display()));
+        }
+        let mut bytes = vec![];
+        file.into_file()
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!("Refusing oversized file: {}", path.display()));
+        }
+        Ok(Some(bytes))
     }
 }
 
@@ -679,7 +759,7 @@ mod fs_tests {
         }
     }
 
-    fn expect_err(result: Result<(), String>, needle: &str) {
+    fn expect_err<T: std::fmt::Debug>(result: Result<T, String>, needle: &str) {
         let e = result.expect_err(&format!("expected an error containing {needle:?}"));
         assert!(e.contains(needle), "expected {needle:?} in: {e}");
     }
@@ -756,6 +836,46 @@ mod fs_tests {
         revoke_everyone(&sub);
         with_me.assert_trusted_tree(&tree).unwrap();
 
+        // A file the installer acts on is read through the handle it was checked on.
+        assert_eq!(
+            with_me.read_trusted_file(&file, 16).unwrap().as_deref(),
+            Some(&b"x"[..])
+        );
+        assert!(
+            with_me
+                .read_trusted_file(&tree.join("missing.json"), 16)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            with_me
+                .read_trusted_file(&root.join("no-such-dir").join("backup.json"), 16)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(&nested, "0123456789").unwrap();
+        expect_err(with_me.read_trusted_file(&nested, 4), "oversized");
+        expect_err(
+            with_me.read_trusted_file(&sub, 16),
+            "Unexpected file/directory",
+        );
+        expect_err(
+            production.read_trusted_file(&file, 16),
+            "untrusted principal",
+        );
+        grant_everyone_write(&nested);
+        expect_err(
+            with_me.read_trusted_file(&nested, 16),
+            "writable by an untrusted principal",
+        );
+        revoke_everyone(&nested);
+        grant_everyone_write(&sub);
+        expect_err(
+            with_me.read_trusted_file(&nested, 16),
+            &format!("writable by an untrusted principal: {}", sub.display()),
+        );
+        revoke_everyone(&sub);
+
         // Wrong kind of object.
         expect_err(
             with_me.assert_trusted_item(&file, true),
@@ -804,6 +924,10 @@ mod fs_tests {
         junction(&whole, &outside);
         work.junctions.push(whole.clone());
         expect_err(with_me.assert_trusted_tree(&whole), "reparse point");
+        expect_err(
+            with_me.read_trusted_file(&whole.join("secret.txt"), 16),
+            "reparse point",
+        );
         std::fs::remove_dir(&whole).unwrap();
         work.junctions.clear();
 
@@ -865,6 +989,32 @@ mod fs_tests {
         production
             .initialize_protected_directory(&protected)
             .unwrap();
+        // An existing directory that is set through its handle passes the new rules on to what
+        // is already in it, as Set-Acl does.
+        let existing = root.join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        icacls(&[
+            existing.to_str().unwrap(),
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/q",
+        ]);
+        let old_child = existing.join("runs.jsonl");
+        std::fs::write(&old_child, "{}").unwrap();
+        production
+            .initialize_protected_directory(&existing)
+            .unwrap();
+        let child = security_of(&old_child).unwrap().unwrap();
+        assert!(
+            child
+                .dacl
+                .unwrap()
+                .iter()
+                .any(|a| a.sid.as_deref() == Some("S-1-5-32-545") && a.flags & 0x10 != 0),
+            "an existing child must inherit the Users rule"
+        );
         // A directory that was open to users before is refused, not repaired.
         let loose = root.join("loose");
         std::fs::create_dir(&loose).unwrap();

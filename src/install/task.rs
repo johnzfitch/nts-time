@@ -27,6 +27,8 @@ pub fn state_name(state: TASK_STATE) -> &'static str {
 }
 
 pub const RUNNING: i32 = 4;
+/// TASK_STATE_QUEUED
+pub const QUEUED: i32 = 2;
 /// TASK_STATE_DISABLED
 pub const DISABLED: i32 = 1;
 
@@ -179,19 +181,54 @@ fn folder_if_empty(service: &ITaskService) -> Result<Option<ITaskFolder>, String
     folder(service, r"\")
 }
 
-/// Starts the task now and waits up to `limit` for it to finish; returns its last result.
-pub fn run_and_wait(limit: std::time::Duration) -> Result<i32, String> {
+/// How the run started by `run_and_wait` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// The run is over: the task's last result, which is the program's exit code or, when the
+    /// program could not be started, a Task Scheduler or Windows error code.
+    Finished(i32),
+    /// Still queued or running when the wait ran out, or Task Scheduler has not recorded the
+    /// run as started: no result for this run yet.
+    StillRunning,
+}
+
+/// Starts the task now and waits up to `limit` for that run to end. The run is followed
+/// through the instance Task Scheduler returns for it, so a run that is still queued is
+/// waited for, not taken for finished.
+pub fn run_and_wait(limit: std::time::Duration) -> Result<RunOutcome, String> {
     let t = task(FOLDER, NAME)?.ok_or("task \\nts-time\\Sync not found")?;
-    unsafe { t.Run(&VARIANT::default()) }.map_err(|e| com("run task", e))?;
+    // A result is this run's only if the last run time moved on from before the start.
+    let started_before = unsafe { t.LastRunTime() }.unwrap_or(0.0);
+    let instance = unsafe { t.Run(&VARIANT::default()) }.map_err(|e| com("run task", e))?;
     let deadline = std::time::Instant::now() + limit;
     // Give the scheduler a moment to move the task out of Ready.
     std::thread::sleep(std::time::Duration::from_secs(2));
-    while unsafe { t.State() }.map_err(|e| com("task state", e))?.0 == RUNNING
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+    loop {
+        // The instance stops answering once its run is over. The registered task's own state
+        // is checked too, in case the instance reports a state before the run has started.
+        let instance_active = unsafe { instance.Refresh() }.is_ok()
+            && unsafe { instance.State() }.is_ok_and(|s| matches!(s.0, QUEUED | RUNNING));
+        let task_active = unsafe { t.State() }.is_ok_and(|s| matches!(s.0, QUEUED | RUNNING));
+        if !instance_active && !task_active {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(RunOutcome::StillRunning);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    unsafe { t.LastTaskResult() }.map_err(|e| com("last result", e))
+    if unsafe { t.LastRunTime() }.unwrap_or(0.0) == started_before {
+        return Ok(RunOutcome::StillRunning);
+    }
+    unsafe { t.LastTaskResult() }
+        .map(RunOutcome::Finished)
+        .map_err(|e| com("last result", e))
+}
+
+/// Task Scheduler's informational results (SCHED_S_*), such as "has not yet run" (0x41303)
+/// or "is still running" (0x41301): not an outcome of the run.
+pub fn is_scheduler_status(result: i32) -> bool {
+    (0x0004_1300..=0x0004_13FF).contains(&result)
 }
 
 fn xml_escape(text: &str) -> String {
@@ -209,6 +246,7 @@ pub fn definition(
     arguments: &str,
     interval_minutes: u32,
     start_utc: &str,
+    enabled: bool,
 ) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -243,7 +281,7 @@ pub fn definition(
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
-    <Enabled>true</Enabled>
+    <Enabled>{enabled}</Enabled>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -269,6 +307,7 @@ mod tests {
             r#"--apply --log "C:\ProgramData\nts-time\runs.jsonl" & <x>"#,
             15,
             "2026-11-29T10:01:00Z",
+            false,
         );
         assert!(x.contains(r"<Command>C:\Program Files\nts-time\nts-time.exe</Command>"));
         assert!(
@@ -278,6 +317,7 @@ mod tests {
         assert!(x.contains("<UserId>S-1-5-18</UserId>"));
         assert!(x.contains("<Delay>PT1M</Delay>"));
         assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(x.contains("<Enabled>false</Enabled>\n  </Settings>"));
     }
 
     #[test]
