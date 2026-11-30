@@ -10,6 +10,7 @@
 //! response validation) comes from `ntp-proto`, the library behind ntpd-rs.
 
 mod clock;
+mod install;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -56,6 +57,8 @@ fn usage() -> ! {
          \x20               [--servers host=group,host=group,...] [--samples N]\n\
          \x20               [--min-agree N] [--max-offset SECS] [--step-threshold SECS]\n\
          \x20               [--max-slew-ppm PPM] [--log FILE.jsonl]\n\
+         \x20      nts-time install [--servers host=group,...] [--interval MINUTES]\n\
+         \x20      nts-time uninstall\n\
          Without --apply nothing on the clock is changed."
     );
     std::process::exit(64)
@@ -610,7 +613,26 @@ struct Run {
 }
 
 fn main() {
+    // Later LoadLibrary calls (by this program or its libraries) look in System32 only, never
+    // in the directory the program was started from. Static imports: see build.rs.
+    unsafe {
+        windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("install" | "uninstall")
+    ) {
+        std::process::exit(install::command(&args));
+    }
+    // Double-clicked in Explorer (a console of its own, someone at the keyboard): explain and
+    // offer to install, or show the last sync when installed. Every other way of starting it
+    // without arguments behaves as before.
+    if args.is_empty() && install::os::owns_interactive_console() {
+        std::process::exit(install::interactive());
+    }
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         println!("nts-time {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -656,20 +678,37 @@ fn main() {
         eprintln!("error: {e}");
         usage()
     });
-    let started = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs_f64(),
-        Err(_) => {
-            eprintln!("error: system clock before 1970; set the approximate date first");
-            std::process::exit(1);
+    std::process::exit(run_and_report(&cfg));
+}
+
+/// One run: query every server, select, correct the clock if `--apply`, print the report,
+/// append the JSON line to `--log`. Returns the process exit code.
+fn run_and_report(cfg: &Config) -> i32 {
+    match run_once(cfg, &mut |_, _| {}) {
+        Ok((run, code)) => {
+            for line in report_lines(&run) {
+                println!("{line}");
+            }
+            code
         }
-    };
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+/// The run itself, without printing: `progress(done, total)` is called after each server.
+/// Appends the JSON line to `--log` and returns the run with its exit code.
+fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run, i32), String> {
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock before 1970; set the approximate date first")?
+        .as_secs_f64();
 
     if cfg.apply {
         // Undo any slew a previous run left behind if it was killed mid-correction.
-        if let Err(e) = clock::prepare() {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
+        clock::prepare()?;
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -681,6 +720,7 @@ fn main() {
         let mut out = Vec::new();
         for (h, g) in &cfg.servers {
             out.push(query_server(&ke, h, g, cfg.samples).await);
+            progress(out.len(), cfg.servers.len());
         }
         out
     });
@@ -713,28 +753,6 @@ fn main() {
         action_detail: detail,
     };
 
-    for s in &run.servers {
-        match (&s.best, &s.error) {
-            (Some(b), _) => println!(
-                "{:<28} offset {:+.6} s  delay {:.6} s  stratum {}  ({} of {} samples ok)",
-                s.host,
-                b.offset,
-                b.delay,
-                b.stratum,
-                s.samples.len(),
-                s.samples.len() + s.sample_errors.len()
-            ),
-            (None, Some(e)) => println!("{:<28} FAILED: {}", s.host, printable(e)),
-            (None, None) => println!("{:<28} FAILED", s.host),
-        }
-    }
-    println!(
-        "agreeing: {} -> {}",
-        run.selection.truechimers.join(", "),
-        run.selection.reason
-    );
-    println!("{}", run.action);
-
     let line = serde_json::to_string(&run).expect("serialize run");
     if let Some(path) = &cfg.log {
         let path = Path::new(path);
@@ -746,7 +764,35 @@ fn main() {
             eprintln!("warning: cannot write log {}: {e}", path.display());
         }
     }
-    std::process::exit(code);
+    Ok((run, code))
+}
+
+/// The technical report: one line per server, the selection, the action.
+fn report_lines(run: &Run) -> Vec<String> {
+    let mut lines: Vec<String> = run
+        .servers
+        .iter()
+        .map(|s| match (&s.best, &s.error) {
+            (Some(b), _) => format!(
+                "{:<28} offset {:+.6} s  delay {:.6} s  stratum {}  ({} of {} samples ok)",
+                s.host,
+                b.offset,
+                b.delay,
+                b.stratum,
+                s.samples.len(),
+                s.samples.len() + s.sample_errors.len()
+            ),
+            (None, Some(e)) => format!("{:<28} FAILED: {}", s.host, printable(e)),
+            (None, None) => format!("{:<28} FAILED", s.host),
+        })
+        .collect();
+    lines.push(format!(
+        "agreeing: {} -> {}",
+        run.selection.truechimers.join(", "),
+        run.selection.reason
+    ));
+    lines.push(run.action.clone());
+    lines
 }
 
 #[cfg(test)]

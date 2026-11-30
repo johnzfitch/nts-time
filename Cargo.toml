@@ -10,6 +10,11 @@ keywords = ["nts", "ntp", "time", "windows", "rfc8915"]
 categories = ["command-line-utilities", "network-programming"]
 publish = false
 
+[features]
+# CI only: lets tests/self-install.faults.e2e.ps1 make one installer step fail (NTS_TIME_FAIL_AT)
+# to check what that failure leaves behind. Never in a release build.
+fault-injection = []
+
 [dependencies]
 # ntpd-rs protocol crate. Its API is internal and unstable, so the version is pinned exactly.
 ntp-proto = { version = "=1.9.0", features = ["__internal-api", "__internal-test"] }
@@ -20,10 +25,32 @@ serde_json = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+# Task Scheduler is a COM API, which windows-sys does not wrap. Used only by the installer.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
+
+[build-dependencies]
+# Icon, version information and manifest compiled into the .exe (needs rc.exe from the Windows SDK).
+embed-resource = "3"
 
 [profile.release]
 lto = true

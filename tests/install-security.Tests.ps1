@@ -163,6 +163,9 @@ $minimal = ConvertTo-ValidatedW32TimeBackup -Backup ('{"Type":"NT5DS","StartType
 Assert-True ($null -eq $minimal.NtpServer -and $null -eq $minimal.UtilizeSslTimeData -and @($minimal.EnableTasks).Count -eq 0) 'Absent settings stay absent'
 $peers = ConvertTo-ValidatedW32TimeBackup -Backup ('{"Type":"AllSync","StartType":"Disabled","NtpServer":"dc1.corp.example,0x8 [2001:db8::1],0x9 10.0.0.1"}' | ConvertFrom-Json)
 Assert-True ($peers.NtpServer -like '*2001:db8::1*') 'Peer lists with IP literals and flags are valid'
+# The registry's own spelling is saved; nts-time.exe accepts the same values regardless of case.
+$mixed = ConvertTo-ValidatedW32TimeBackup -Backup ('{"Type":"ntp","StartType":"manual","Tasks":[{"name":"SynchronizeTime","state":"ready"}]}' | ConvertFrom-Json)
+Assert-True ($mixed.Type -eq 'NTP' -and $mixed.StartType -eq 'Manual' -and @($mixed.EnableTasks).Count -eq 1) 'Known names match regardless of case'
 
 function Assert-BackupRejected([string]$Json, [string]$Pattern) {
     Assert-Throws { ConvertTo-ValidatedW32TimeBackup -Backup ($Json | ConvertFrom-Json) } $Pattern

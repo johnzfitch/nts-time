@@ -57,10 +57,20 @@ The Windows release binary statically links these crates (from `cargo tree -e no
 | [`typenum`](https://crates.io/crates/typenum) | 1.20.1 | MIT OR Apache-2.0 |
 | [`unicode-ident`](https://crates.io/crates/unicode-ident) | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | [`untrusted`](https://crates.io/crates/untrusted) | 0.9.0 | ISC |
+| [`windows`](https://crates.io/crates/windows) | 0.62.2 | MIT OR Apache-2.0 |
+| [`windows-collections`](https://crates.io/crates/windows-collections) | 0.3.2 | MIT OR Apache-2.0 |
+| [`windows-core`](https://crates.io/crates/windows-core) | 0.62.2 | MIT OR Apache-2.0 |
+| [`windows-future`](https://crates.io/crates/windows-future) | 0.3.2 | MIT OR Apache-2.0 |
+| [`windows-implement`](https://crates.io/crates/windows-implement) | 0.60.2 | MIT OR Apache-2.0 |
+| [`windows-interface`](https://crates.io/crates/windows-interface) | 0.59.3 | MIT OR Apache-2.0 |
 | [`windows-link`](https://crates.io/crates/windows-link) | 0.2.1 | MIT OR Apache-2.0 |
+| [`windows-numerics`](https://crates.io/crates/windows-numerics) | 0.3.1 | MIT OR Apache-2.0 |
+| [`windows-result`](https://crates.io/crates/windows-result) | 0.4.1 | MIT OR Apache-2.0 |
+| [`windows-strings`](https://crates.io/crates/windows-strings) | 0.5.1 | MIT OR Apache-2.0 |
 | [`windows-sys`](https://crates.io/crates/windows-sys) | 0.59.0 | MIT OR Apache-2.0 |
 | [`windows-sys`](https://crates.io/crates/windows-sys) | 0.61.2 | MIT OR Apache-2.0 |
 | [`windows-targets`](https://crates.io/crates/windows-targets) | 0.52.6 | MIT OR Apache-2.0 |
+| [`windows-threading`](https://crates.io/crates/windows-threading) | 0.2.1 | MIT OR Apache-2.0 |
 | [`windows_x86_64_msvc`](https://crates.io/crates/windows_x86_64_msvc) | 0.52.6 | MIT OR Apache-2.0 |
 | [`zerocopy`](https://crates.io/crates/zerocopy) | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | [`zeroize`](https://crates.io/crates/zeroize) | 1.9.1 | Apache-2.0 OR MIT |
