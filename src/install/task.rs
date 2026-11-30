@@ -27,6 +27,8 @@ pub fn state_name(state: TASK_STATE) -> &'static str {
 }
 
 pub const RUNNING: i32 = 4;
+/// TASK_STATE_DISABLED
+pub const DISABLED: i32 = 1;
 
 fn com(what: &str, e: windows::core::Error) -> String {
     format!("Task Scheduler: {what}: {e}")

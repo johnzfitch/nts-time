@@ -8,7 +8,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_INPUT_HANDLE,
+    ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE, GetConsoleMode, GetConsoleProcessList,
+    GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -140,6 +141,26 @@ pub fn owns_interactive_console() -> bool {
     unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) != FALSE }
 }
 
+/// In a console window of its own, turns off QuickEdit: with it on, one click in the window
+/// starts a selection, and the program then stops at its next output until a key is pressed,
+/// which looks like a hang. Only for a window this process owns; a terminal the user started
+/// it from keeps its settings.
+pub fn disable_quick_edit() {
+    if !owns_interactive_console() {
+        return;
+    }
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if GetConsoleMode(input, &mut mode) != FALSE {
+            SetConsoleMode(
+                input,
+                (mode | ENABLE_EXTENDED_FLAGS) & !ENABLE_QUICK_EDIT_MODE,
+            );
+        }
+    }
+}
+
 /// Asks a yes/no question on the console; anything but y/yes is no.
 pub fn confirm(question: &str) -> bool {
     use std::io::Write;
@@ -189,9 +210,10 @@ pub fn quote_arg(arg: &str) -> String {
     out
 }
 
-/// Runs this program again with the same arguments through a UAC prompt and waits for it.
-/// The elevated copy gets its own console window, so it pauses before closing.
-pub fn relaunch_elevated(args: &[String]) -> Result<i32, String> {
+/// Runs this program again with the same arguments through a UAC prompt; with `wait`, waits
+/// for it and returns its exit code. The elevated copy gets its own console window, so it
+/// pauses before closing.
+pub fn relaunch_elevated(args: &[String], wait: bool) -> Result<Option<i32>, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate the executable: {e}"))?;
     let params = args
         .iter()
@@ -221,14 +243,17 @@ pub fn relaunch_elevated(args: &[String]) -> Result<i32, String> {
     }
     let mut code = 1u32;
     unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
-        GetExitCodeProcess(info.hProcess, &mut code);
+        if wait {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            GetExitCodeProcess(info.hProcess, &mut code);
+        }
         CloseHandle(info.hProcess);
     }
-    Ok(code as i32)
+    Ok(wait.then_some(code as i32))
 }
 
 /// Runs a program from the system directory by full path and returns its exit code.
+#[cfg(test)]
 pub fn run_system_tool(name: &str, args: &[&str]) -> Result<i32, String> {
     let path = system_dir().join(name);
     let status = std::process::Command::new(&path)
@@ -236,6 +261,23 @@ pub fn run_system_tool(name: &str, args: &[&str]) -> Result<i32, String> {
         .status()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Like `run_system_tool`, but returns what the program printed instead of letting it into
+/// the window, where it would break up the step lines.
+pub fn capture_system_tool(name: &str, args: &[&str]) -> Result<(i32, String), String> {
+    let path = system_dir().join(name);
+    let out = std::process::Command::new(&path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((out.status.code().unwrap_or(1), text.trim().to_string()))
 }
 
 /// Case-insensitive comparison of two absolute paths, as NTFS compares names.

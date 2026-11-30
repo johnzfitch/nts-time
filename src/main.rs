@@ -627,8 +627,9 @@ fn main() {
     ) {
         std::process::exit(install::command(&args));
     }
-    // Double-clicked in Explorer (a console of its own, someone at the keyboard): report, then
-    // offer to install. Every other way of starting it without arguments behaves as before.
+    // Double-clicked in Explorer (a console of its own, someone at the keyboard): explain and
+    // offer to install, or show the last sync when installed. Every other way of starting it
+    // without arguments behaves as before.
     if args.is_empty() && install::os::owns_interactive_console() {
         std::process::exit(install::interactive());
     }
@@ -683,20 +684,31 @@ fn main() {
 /// One run: query every server, select, correct the clock if `--apply`, print the report,
 /// append the JSON line to `--log`. Returns the process exit code.
 fn run_and_report(cfg: &Config) -> i32 {
-    let started = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs_f64(),
-        Err(_) => {
-            eprintln!("error: system clock before 1970; set the approximate date first");
-            return 1;
+    match run_once(cfg, &mut |_, _| {}) {
+        Ok((run, code)) => {
+            for line in report_lines(&run) {
+                println!("{line}");
+            }
+            code
         }
-    };
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+/// The run itself, without printing: `progress(done, total)` is called after each server.
+/// Appends the JSON line to `--log` and returns the run with its exit code.
+fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run, i32), String> {
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock before 1970; set the approximate date first")?
+        .as_secs_f64();
 
     if cfg.apply {
         // Undo any slew a previous run left behind if it was killed mid-correction.
-        if let Err(e) = clock::prepare() {
-            eprintln!("error: {e}");
-            return 1;
-        }
+        clock::prepare()?;
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -708,6 +720,7 @@ fn run_and_report(cfg: &Config) -> i32 {
         let mut out = Vec::new();
         for (h, g) in &cfg.servers {
             out.push(query_server(&ke, h, g, cfg.samples).await);
+            progress(out.len(), cfg.servers.len());
         }
         out
     });
@@ -740,28 +753,6 @@ fn run_and_report(cfg: &Config) -> i32 {
         action_detail: detail,
     };
 
-    for s in &run.servers {
-        match (&s.best, &s.error) {
-            (Some(b), _) => println!(
-                "{:<28} offset {:+.6} s  delay {:.6} s  stratum {}  ({} of {} samples ok)",
-                s.host,
-                b.offset,
-                b.delay,
-                b.stratum,
-                s.samples.len(),
-                s.samples.len() + s.sample_errors.len()
-            ),
-            (None, Some(e)) => println!("{:<28} FAILED: {}", s.host, printable(e)),
-            (None, None) => println!("{:<28} FAILED", s.host),
-        }
-    }
-    println!(
-        "agreeing: {} -> {}",
-        run.selection.truechimers.join(", "),
-        run.selection.reason
-    );
-    println!("{}", run.action);
-
     let line = serde_json::to_string(&run).expect("serialize run");
     if let Some(path) = &cfg.log {
         let path = Path::new(path);
@@ -773,7 +764,35 @@ fn run_and_report(cfg: &Config) -> i32 {
             eprintln!("warning: cannot write log {}: {e}", path.display());
         }
     }
-    code
+    Ok((run, code))
+}
+
+/// The technical report: one line per server, the selection, the action.
+fn report_lines(run: &Run) -> Vec<String> {
+    let mut lines: Vec<String> = run
+        .servers
+        .iter()
+        .map(|s| match (&s.best, &s.error) {
+            (Some(b), _) => format!(
+                "{:<28} offset {:+.6} s  delay {:.6} s  stratum {}  ({} of {} samples ok)",
+                s.host,
+                b.offset,
+                b.delay,
+                b.stratum,
+                s.samples.len(),
+                s.samples.len() + s.sample_errors.len()
+            ),
+            (None, Some(e)) => format!("{:<28} FAILED: {}", s.host, printable(e)),
+            (None, None) => format!("{:<28} FAILED", s.host),
+        })
+        .collect();
+    lines.push(format!(
+        "agreeing: {} -> {}",
+        run.selection.truechimers.join(", "),
+        run.selection.reason
+    ));
+    lines.push(run.action.clone());
+    lines
 }
 
 #[cfg(test)]

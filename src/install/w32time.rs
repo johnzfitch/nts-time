@@ -528,12 +528,16 @@ pub fn restore(saved: Option<&Restore>) -> Result<String, String> {
     Ok(summary)
 }
 
-/// Starts W32Time and makes it pick up the restored settings and sync now.
-pub fn restart_and_resync() -> Result<(), String> {
+/// Starts W32Time and makes it pick up the restored settings and sync now. Returns what
+/// w32tm printed, for the install log.
+pub fn restart_and_resync() -> Result<String, String> {
     Service::open(true)?.start()?;
-    super::os::run_system_tool("w32tm.exe", &["/config", "/update"])?;
-    super::os::run_system_tool("w32tm.exe", &["/resync"])?;
-    Ok(())
+    let mut transcript = vec![];
+    for args in [&["/config", "/update"][..], &["/resync"][..]] {
+        let (code, text) = super::os::capture_system_tool("w32tm.exe", args)?;
+        transcript.push(format!("w32tm {} (exit {code}): {text}", args.join(" ")));
+    }
+    Ok(transcript.join("\n"))
 }
 
 #[cfg(test)]

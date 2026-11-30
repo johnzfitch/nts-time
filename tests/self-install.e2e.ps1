@@ -41,6 +41,8 @@ function Get-W32TimeState {
 function Assert-Installed([int]$Interval) {
     Assert-True (Test-Path -LiteralPath $installed) 'program not copied to Program Files'
     $t = Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync'
+    # A reinstall disables the task while it replaces the program; it must be on again.
+    Assert-True ($t.State -ne 'Disabled' -and $t.Settings.Enabled) "task is disabled (state $($t.State))"
     Assert-True ($t.Principal.UserId -in @('SYSTEM', 'S-1-5-18')) "task must run as SYSTEM, runs as $($t.Principal.UserId)"
     Assert-True ($t.Principal.RunLevel -eq 'Highest') "task run level is $($t.Principal.RunLevel)"
     Assert-True ($t.Actions[0].Execute -eq $installed) "task runs $($t.Actions[0].Execute)"
@@ -77,6 +79,19 @@ function Assert-Uninstalled($Original) {
     Assert-True (-not (Test-Path -LiteralPath $backup)) 'backup must be renamed after restoring'
 }
 
+$runs = Join-Path $dataDir 'runs.jsonl'
+$script:runLines = 0
+# Each install ends with a real run of the task: a new --apply line must have appeared.
+function Assert-FreshRun([string]$Step) {
+    Assert-True (Test-Path -LiteralPath $runs) "${Step}: the first scheduled run wrote no log line"
+    $lines = @(Get-Content -LiteralPath $runs)
+    Assert-True ($lines.Count -gt $script:runLines) "${Step}: the task did not run (no new line in runs.jsonl)"
+    $script:runLines = $lines.Count
+    $last = $lines[-1] | ConvertFrom-Json
+    Assert-True ($last.apply -eq $true) "${Step}: the scheduled run did not run with --apply"
+    Write-Output "${Step} scheduled run: $($last.action)"
+}
+
 $original = Get-W32TimeState
 Write-Output "original W32Time state: $($original | ConvertTo-Json -Compress)"
 
@@ -86,11 +101,7 @@ Assert-True ($LASTEXITCODE -eq 0) "install exited $LASTEXITCODE"
 Assert-Installed 30
 # The task must really have run, as SYSTEM, with --apply: the account argument and the start
 # boundary are only proven by a run, not by the stored definition.
-$runs = Join-Path $dataDir 'runs.jsonl'
-Assert-True (Test-Path -LiteralPath $runs) 'the first scheduled run wrote no log line'
-$last = Get-Content -LiteralPath $runs -Tail 1 | ConvertFrom-Json
-Assert-True ($last.apply -eq $true) 'the scheduled run did not run with --apply'
-Write-Output "first scheduled run: $($last.action)"
+Assert-FreshRun 'install'
 $info = Get-ScheduledTaskInfo -TaskPath '\nts-time\' -TaskName 'Sync'
 Assert-True ($info.LastTaskResult -in @(0, 2, 3)) "first scheduled run returned $($info.LastTaskResult)"
 if ($info.LastTaskResult -ne 0) { Write-Output "::warning::first scheduled run returned $($info.LastTaskResult) (servers disagreed or offset too large)" }
@@ -100,6 +111,7 @@ $backupHash = (Get-FileHash -LiteralPath $backup).Hash
 & $Exe install
 Assert-True ($LASTEXITCODE -eq 0) "reinstall exited $LASTEXITCODE"
 Assert-Installed 15
+Assert-FreshRun 'reinstall'
 Assert-True ((Get-FileHash -LiteralPath $backup).Hash -eq $backupHash) 'reinstall must keep the original backup'
 
 # 3. Uninstall with the installed copy, as Settings > Apps does: it cannot delete itself,
@@ -116,6 +128,7 @@ Assert-True (@($renames | Where-Object { $_ -like "*$($pending[0].Name)" }).Coun
 & $Exe install
 Assert-True ($LASTEXITCODE -eq 0) "install after uninstall exited $LASTEXITCODE"
 Assert-Installed 15
+Assert-FreshRun 'install after uninstall'
 $renames = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations).PendingFileRenameOperations
 Assert-True (@($renames | Where-Object { $_ -like '*\nts-time.exe' }).Count -eq 0) 'the reinstalled program is scheduled for deletion'
 
