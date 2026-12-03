@@ -8,8 +8,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Console::{
-    ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE, GetConsoleMode, GetConsoleProcessList,
-    GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle,
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
     SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL, ShowWindow};
 use windows_sys::core::GUID;
 
 use super::acl::wide;
@@ -128,58 +128,36 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// True when Windows made a console just for this process (double-clicked in Explorer, or
-/// started by UAC elevation) and someone can type into it. Only then may the program ask
-/// questions or wait for Enter; scripts, terminals and the scheduled task never see either.
-pub fn owns_interactive_console() -> bool {
+/// Whether this process was started for someone to look at a window rather than from a
+/// terminal or a script: from Explorer, Settings > Apps or a UAC prompt.
+///
+/// The manifest asks Windows (11 24H2 and later) not to give such a start a console, so
+/// there is none and nothing was handed over in its place: no standard handles. A terminal
+/// shares its console; a script or CI job passes pipes or files. Older Windows still makes
+/// a console window just for this process, which is hidden and let go of here.
+pub fn wants_window() -> bool {
     let mut ids = [0u32; 2];
     let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-    if count != 1 {
-        return false;
-    }
-    let mut mode = 0u32;
-    unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) != FALSE }
-}
-
-/// In a console window of its own, turns off QuickEdit: with it on, one click in the window
-/// starts a selection, and the program then stops at its next output until a key is pressed,
-/// which looks like a hang. Only for a window this process owns; a terminal the user started
-/// it from keeps its settings.
-pub fn disable_quick_edit() {
-    if !owns_interactive_console() {
-        return;
-    }
-    unsafe {
-        let input = GetStdHandle(STD_INPUT_HANDLE);
-        let mut mode = 0u32;
-        if GetConsoleMode(input, &mut mode) != FALSE {
-            SetConsoleMode(
-                input,
-                (mode | ENABLE_EXTENDED_FLAGS) & !ENABLE_QUICK_EDIT_MODE,
-            );
+    match count {
+        0 => [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .iter()
+            .all(|&n| unsafe { GetStdHandle(n) }.is_null()),
+        1 => {
+            let mut mode = 0u32;
+            let window = unsafe { GetConsoleWindow() };
+            // A console with no window (CREATE_NO_WINDOW) belongs to a script.
+            if window.is_null()
+                || unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) } == FALSE
+            {
+                return false;
+            }
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+                FreeConsole();
+            }
+            true
         }
-    }
-}
-
-/// Asks a yes/no question on the console; anything but y/yes is no.
-pub fn confirm(question: &str) -> bool {
-    use std::io::Write;
-    print!("{question} [y/N] ");
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    if std::io::stdin().read_line(&mut answer).is_err() {
-        return false;
-    }
-    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
-
-/// Keeps a console Windows opened for this process from vanishing before it can be read.
-pub fn pause_if_own_console() {
-    if owns_interactive_console() {
-        println!();
-        println!("Press Enter to close this window.");
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
+        _ => false,
     }
 }
 
@@ -267,9 +245,13 @@ pub fn run_system_tool(name: &str, args: &[&str]) -> Result<i32, String> {
 /// the window, where it would break up the step lines.
 pub fn capture_system_tool(name: &str, args: &[&str]) -> Result<(i32, String), String> {
     let path = system_dir().join(name);
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new(&path)
         .args(args)
         .stdin(std::process::Stdio::null())
+        // CREATE_NO_WINDOW: started from the setup window, which has no console, a console
+        // program would otherwise flash one of its own.
+        .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let text = format!(

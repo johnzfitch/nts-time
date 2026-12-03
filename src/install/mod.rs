@@ -13,6 +13,7 @@
 //! load system DLLs planted beside it.
 
 pub mod acl;
+pub mod gui;
 pub mod os;
 pub mod task;
 pub mod w32time;
@@ -27,6 +28,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use acl::{Checker, wide};
+use gui::{Event, Mark};
+
+/// Passed to the elevated copy by the copy that asked for approval: show the window, not
+/// console text. Not for people to type.
+pub const WINDOW_FLAG: &str = "--window";
 
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time";
 /// Windows 10 calls the list "Apps & features" and Windows 11 "Installed apps"; both are
@@ -105,12 +111,14 @@ fn task_safe_servers(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b".:=,_ -".contains(&b))
 }
 
-/// Install and uninstall output. The window shows one plain line per step; everything,
-/// including the technical detail, is also appended to %ProgramData%\nts-time\install.log
-/// once that directory is known to be protected.
+/// Install and uninstall output. The console or the window shows one plain line per step;
+/// everything, including the technical detail, is also appended to
+/// %ProgramData%\nts-time\install.log once that directory is known to be protected.
 #[derive(Default)]
 struct Log {
     file: Option<std::fs::File>,
+    /// The window, when there is one: each step also goes there.
+    window: Option<gui::Sink>,
     /// A step's label is on screen and its outcome not yet.
     open: bool,
     /// The open step's label, and the width of what is on screen for it now.
@@ -144,10 +152,16 @@ impl Log {
         self.label = label.to_string();
         self.shown = 0;
         self.detail(label);
+        if let Some(w) = &self.window {
+            w.send(Event::Begin(label.to_string()));
+        }
         self.progress(running);
     }
     /// Replaces the open step's text, in a console window.
     fn progress(&mut self, running: &str) {
+        if let Some(w) = &self.window {
+            w.send(Event::Progress(running.to_string()));
+        }
         let redraw = redraw_allowed();
         if self.shown > 0 && !redraw {
             return;
@@ -162,7 +176,24 @@ impl Log {
         let _ = std::io::stdout().flush();
         self.shown = self.shown.max(text.chars().count());
     }
+    /// The open step finished as intended.
     fn end(&mut self, outcome: &str) {
+        self.finish(Mark::Done, outcome);
+    }
+    /// The open step finished, but not fully; setup or uninstall goes on.
+    fn warn(&mut self, outcome: &str) {
+        self.finish(Mark::Warning, outcome);
+    }
+    /// The open step failed.
+    fn fail(&mut self, outcome: &str) {
+        self.finish(Mark::Failed, outcome);
+    }
+    fn finish(&mut self, mark: Mark, outcome: &str) {
+        if let Some(w) = &self.window
+            && self.open
+        {
+            w.send(Event::End(mark, outcome.to_string()));
+        }
         if !self.open {
             println!("  {outcome}");
         } else if redraw_allowed() {
@@ -183,15 +214,27 @@ impl Log {
     }
     /// A paragraph after the steps.
     fn say(&mut self, text: &str) {
+        self.say_in_window(text, text);
+    }
+    /// Like `say`, but the window gets `window_text`: its title already says what `text`
+    /// starts with ("Setup stopped", say).
+    fn say_in_window(&mut self, text: &str, window_text: &str) {
         self.close_line();
         println!("{text}");
         self.detail(text);
+        if let Some(w) = &self.window {
+            w.send(Event::Say(window_text.to_string()));
+        }
     }
 }
 
 /// `nts-time install ...` and `nts-time uninstall`: elevates when needed and returns the
-/// process exit code.
+/// process exit code. From a terminal the steps are printed there (or, once approval was
+/// needed, shown in a window while the terminal waits for the result); from Settings > Apps or
+/// Explorer there is no terminal, and the steps are shown in a window.
 pub fn command(args: &[String]) -> i32 {
+    let flagged = args.iter().any(|a| a == WINDOW_FLAG);
+    let args: Vec<String> = args.iter().filter(|a| *a != WINDOW_FLAG).cloned().collect();
     let (verb, rest) = (args[0].as_str(), &args[1..]);
     let parsed = match verb {
         "install" => parse_install_args(rest).map(Some),
@@ -208,19 +251,33 @@ pub fn command(args: &[String]) -> i32 {
             return 64;
         }
     };
+    // Called first and always: on Windows before 11 24H2 it also hides the console Windows
+    // gave this process, which the flag alone would leave beside the window.
+    let window = os::wants_window() || flagged;
     if !os::is_elevated() {
-        // Started from Settings > Apps (a window of its own): hand over to the elevated window
-        // and close. Started from a terminal: wait, so the terminal gets the exit code.
-        let own_window = os::owns_interactive_console();
-        println!("Windows will ask for administrator approval; {verb} continues in a new window.");
-        if !own_window {
-            println!("This terminal waits until that window closes.");
-        }
-        return match os::relaunch_elevated(args, !own_window) {
-            Ok(None) | Ok(Some(0)) => {
-                if !own_window {
-                    println!("{verb} finished.");
+        // The elevated copy has no console of its own: it shows the steps in a window.
+        let mut elevated = args.clone();
+        elevated.push(WINDOW_FLAG.to_string());
+        if window {
+            // Settings > Apps: nothing to report to; the elevated window takes over.
+            return match os::relaunch_elevated(&elevated, false) {
+                Ok(_) => 0,
+                Err(e) => {
+                    let what = if verb == "install" {
+                        "Setup"
+                    } else {
+                        "Uninstall"
+                    };
+                    gui::message(&format!("{what} did not run: {e}."), true);
+                    1
                 }
+            };
+        }
+        println!("Windows will ask for administrator approval; {verb} continues in a new window.");
+        println!("This terminal waits until that window closes.");
+        return match os::relaunch_elevated(&elevated, true) {
+            Ok(None) | Ok(Some(0)) => {
+                println!("{verb} finished.");
                 0
             }
             Ok(Some(code)) => {
@@ -229,37 +286,61 @@ pub fn command(args: &[String]) -> i32 {
                 );
                 code
             }
-            Err(e) if own_window => {
-                let not = if verb == "install" {
-                    "installed"
-                } else {
-                    "uninstalled"
-                };
-                println!();
-                println!("Not {not}: {e}.");
-                os::pause_if_own_console();
-                1
-            }
             Err(e) => {
                 eprintln!("error: {e}");
                 1
             }
         };
     }
-    os::disable_quick_edit();
+    if window {
+        return in_window(opts);
+    }
     let result = match opts {
-        Some(o) => install(&o),
-        None => uninstall(),
+        Some(o) => install(&o, None).map(|()| true),
+        None => uninstall(None),
     };
-    os::pause_if_own_console();
     if result.is_ok() { 0 } else { 1 }
 }
 
-/// Double-clicked in Explorer: say what installing does and offer it, or how the installed
-/// copy is doing. The check against the time servers happens once, in the setup window,
-/// before anything is changed.
+/// Runs setup (`Some`) or uninstall (`None`) with the steps shown in a window.
+fn in_window(opts: Option<InstallOptions>) -> i32 {
+    let page = match &opts {
+        Some(_) => gui::Page::Steps {
+            title: format!("Installing nts-time {}", env!("CARGO_PKG_VERSION")),
+            subtitle: "The time servers are checked first; nothing is changed unless they agree."
+                .into(),
+        },
+        None => gui::Page::Steps {
+            title: "Uninstalling nts-time".into(),
+            subtitle: "Windows' own time settings are put back first.".into(),
+        },
+    };
+    let log = Paths::new().ok().map(|p| p.install_log);
+    gui::run(
+        page,
+        log,
+        Some(Box::new(move |sink: gui::Sink| {
+            let (mark, headline) = match opts {
+                Some(o) => match install(&o, Some(sink)) {
+                    Ok(()) => (Mark::Done, "nts-time is installed"),
+                    Err(_) => (Mark::Failed, "Setup stopped"),
+                },
+                None => match uninstall(Some(sink)) {
+                    Ok(true) => (Mark::Done, "nts-time is uninstalled"),
+                    Ok(false) => (Mark::Done, "nts-time is not installed"),
+                    Err(_) => (Mark::Failed, "Uninstall stopped"),
+                },
+            };
+            (mark, headline.to_string())
+        })),
+    )
+}
+
+/// Double-clicked in Explorer: when not installed (or only partly), setup starts at once, and
+/// the Windows administrator prompt is the one question; when installed, a window shows how
+/// the installed copy is doing. The check against the time servers happens once, in the
+/// setup window, before anything is changed.
 pub fn interactive() -> i32 {
-    os::disable_quick_edit();
     let version = env!("CARGO_PKG_VERSION");
     let paths = Paths::new().ok();
     let exe_present = paths.as_ref().is_some_and(|p| p.exe.exists());
@@ -267,107 +348,127 @@ pub fn interactive() -> i32 {
     // A standard account cannot read the SYSTEM task (Access is denied); an elevated one
     // also sees a missing or disabled task.
     let task_state = task::state();
-    let installed = exe_present || entry.is_some() || matches!(task_state, Ok(Some(_)));
-    let result = if installed {
-        // The installed version, not this file's: the user may have double-clicked a newer
-        // download.
-        let installed_version = entry
-            .as_ref()
-            .and_then(|k| k.get_string("DisplayVersion").ok().flatten());
-        let name = match &installed_version {
-            Some(v) => format!("nts-time {v}"),
-            None => "nts-time".to_string(),
-        };
-        // Keeping the clock takes the program, its task and Windows time sync turned off.
-        // W32Time's Type is the signal a standard account can read: NoSync exactly while
-        // nts-time is the time source. A setup that stopped part-way turns it back on.
-        let task_off = matches!(task_state, Ok(None) | Ok(Some(task::DISABLED)));
-        if exe_present && w32time::sync_is_off().unwrap_or(true) && !task_off {
-            println!("{name} is installed and keeps this PC's clock accurate.");
-            match paths.as_ref().and_then(|p| last_run(&p.log)) {
-                Some(run) => println!("Last sync {}: {}.", ago(&run), describe_run(&run)),
-                None => {
-                    println!("No sync has been recorded yet; the first runs within 15 minutes.")
-                }
-            }
-            if installed_version.as_deref().is_some_and(|v| v != version) {
-                let me = std::env::current_exe()
-                    .map(|p| os::quote_arg(&p.to_string_lossy()))
-                    .unwrap_or_else(|_| "nts-time.exe".into());
-                println!();
-                println!("This file is version {version}. To switch to it, run in a terminal:");
-                println!("  {me} install");
-            }
-            println!();
-            println!("{UNINSTALL_HINT}");
-            Some(0)
-        } else {
-            println!("{name} is only partly installed and is not keeping the clock in sync:");
-            println!("its setup did not finish. Running setup again repairs it.");
-            println!();
-            println!("{UNINSTALL_HINT}");
-            println!();
-            offer_setup("Run setup again now?")
+    // Keeping the clock takes the program, its task and Windows time sync turned off.
+    // W32Time's Type is the signal a standard account can read: NoSync exactly while
+    // nts-time is the time source. A setup that stopped part-way turns it back on, and
+    // running setup again repairs it.
+    let task_off = matches!(task_state, Ok(None) | Ok(Some(task::DISABLED)));
+    let syncing = exe_present && w32time::sync_is_off().unwrap_or(true) && !task_off;
+    if !syncing {
+        if os::is_elevated() {
+            return in_window(Some(InstallOptions {
+                servers: None,
+                interval_minutes: 15,
+            }));
         }
-    } else {
-        println!("nts-time {version}");
-        println!("Keeps this PC's clock accurate using authenticated time servers (NTS).");
-        println!();
-        println!("Installing will:");
-        println!(
-            "  - check the time servers first, and stop before touching Windows' time settings if they don't agree"
-        );
-        println!("  - copy nts-time to Program Files and run it at startup and every 15 minutes");
-        println!(
-            "  - turn off Windows time sync (your settings are backed up and put back if you uninstall)"
-        );
-        println!("  - add nts-time to Settings > Apps, where you can uninstall it");
-        println!();
-        offer_setup("Install nts-time now?")
+        return match os::relaunch_elevated(&["install".into(), WINDOW_FLAG.into()], false) {
+            Ok(_) => 0,
+            Err(e) => {
+                gui::message(&format!("Setup did not run: {e}."), true);
+                1
+            }
+        };
+    }
+
+    // The installed version, not this file's: the user may have double-clicked a newer
+    // download.
+    let installed_version = entry
+        .as_ref()
+        .and_then(|k| k.get_string("DisplayVersion").ok().flatten());
+    let mut rows = vec![];
+    match paths.as_ref().and_then(|p| last_run(&p.log)) {
+        Some(run) => {
+            rows.push(gui::Row {
+                image: if corrected(&run) {
+                    gui::IMG_STATUS_SUCCESS
+                } else {
+                    gui::IMG_STATUS_WARNING
+                },
+                label: "Last sync".into(),
+                value: format!("{}: {}", ago(&run), describe_run(&run)),
+            });
+            if let Some(servers) = servers_summary(&run) {
+                rows.push(gui::Row {
+                    image: gui::IMG_NTS_SERVERS,
+                    label: "Time servers".into(),
+                    value: servers,
+                });
+            }
+        }
+        None => rows.push(gui::Row {
+            image: gui::IMG_STATUS_INFO,
+            label: "Last sync".into(),
+            value: "none recorded yet; the first runs within 15 minutes".into(),
+        }),
+    }
+    rows.push(gui::Row {
+        image: gui::IMG_APP_LOGO,
+        label: "Installed version".into(),
+        value: installed_version
+            .clone()
+            .unwrap_or_else(|| "unknown".into()),
+    });
+    let mut actions = vec![];
+    if installed_version.as_deref().is_some_and(|v| v != version) {
+        rows.push(gui::Row {
+            image: gui::IMG_STATUS_INFO,
+            label: "This file".into(),
+            value: format!("version {version}: Update installs it"),
+        });
+        actions.push(gui::Action::Update);
+    }
+    actions.push(gui::Action::Uninstall);
+    gui::run(
+        gui::Page::Status {
+            title: "nts-time is keeping this PC's clock accurate".into(),
+            subtitle: "It checks the time with authenticated time servers (NTS) at startup and on a schedule. It can also be uninstalled from Settings > Apps.".into(),
+            rows,
+            actions,
+        },
+        paths.map(|p| p.install_log),
+        None,
+    )
+}
+
+/// An error message as a sentence on its own: capital first letter, full stop.
+fn sentence(e: &str) -> String {
+    let mut chars = e.trim().chars();
+    let mut s: String = match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => return String::new(),
     };
-    match result {
-        Some(code) => {
-            os::pause_if_own_console();
-            code
-        }
-        // The setup window took over; this one closes.
-        None => 0,
+    if !s.ends_with('.') {
+        s.push('.');
     }
+    s
 }
 
-/// Asks, then runs setup in this window (already elevated) or in an elevated one. `None`
-/// when the elevated window has taken over.
-fn offer_setup(question: &str) -> Option<i32> {
-    if !os::confirm(question) {
-        println!("Nothing was changed.");
-        return Some(0);
+/// "8 of 8 agree", from a run record.
+fn servers_summary(v: &serde_json::Value) -> Option<String> {
+    let servers = v["servers"].as_array()?;
+    let responded = servers.iter().filter(|s| !s["best"].is_null()).count();
+    let agree = v["selection"]["truechimers"].as_array().map_or(0, Vec::len);
+    if responded == 0 {
+        return Some("none answered".into());
     }
-    if os::is_elevated() {
-        println!();
-        let opts = InstallOptions {
-            servers: None,
-            interval_minutes: 15,
-        };
-        return Some(if install(&opts).is_ok() { 0 } else { 1 });
-    }
-    println!("Windows will ask for administrator approval; setup continues in a new window.");
-    match os::relaunch_elevated(&["install".to_string()], false) {
-        Ok(_) => None,
-        Err(e) => {
-            println!();
-            println!("Setup did not run: {e}.");
-            Some(1)
-        }
-    }
+    let silent = servers.len() - responded;
+    Some(if silent == 0 {
+        format!("{agree} of {responded} agree")
+    } else {
+        format!("{agree} of {responded} that answered agree ({silent} did not answer)")
+    })
 }
 
-fn install(opts: &InstallOptions) -> Result<(), String> {
+fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Result<(), String> {
     println!("nts-time {} setup", env!("CARGO_PKG_VERSION"));
     println!();
-    let mut log = Log::default();
+    let mut log = Log {
+        window,
+        ..Log::default()
+    };
     let result = install_inner(opts, &mut log);
     if log.open {
-        log.end("failed");
+        log.fail("failed");
     }
     println!();
     match &result {
@@ -376,7 +477,7 @@ fn install(opts: &InstallOptions) -> Result<(), String> {
             log.say(UNINSTALL_HINT);
         }
         Err(e) => {
-            log.say(&format!("Setup stopped: {e}"));
+            log.say_in_window(&format!("Setup stopped: {e}"), &sentence(e));
         }
     }
     if log.file.is_some()
@@ -454,7 +555,7 @@ fn install_steps(
         log.detail(&line);
     }
     if code != 0 {
-        log.end("failed");
+        log.fail("failed");
         return Err(format!(
             "{}. Windows' time settings were not changed.",
             check_failure(&run, code, cfg.max_offset)
@@ -471,7 +572,7 @@ fn install_steps(
         prepare_files(p, checker, source, log).and_then(|()| register_task(opts, p, log));
     if let Err(e) = prepared {
         if log.open {
-            log.end("failed");
+            log.fail("failed");
         }
         if was_on && let Err(e) = task::set_enabled(task::FOLDER, task::NAME, true) {
             log.detail(&format!("could not turn the previous task back on: {e}"));
@@ -482,7 +583,7 @@ fn install_steps(
     // From here a failure must not leave the PC with no time sync at all.
     if let Err(e) = switch_to_nts_time(log) {
         if log.open {
-            log.end("failed");
+            log.fail("failed");
         }
         let put_back = put_windows_sync_back(p, checker, log);
         return Err(format!("{e}. {put_back}"));
@@ -656,7 +757,7 @@ fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<(), String>
         Err(e) => e,
         Ok(task::RunOutcome::StillRunning) => {
             log.detail("first run: still running after 6 minutes");
-            log.end("not finished yet; it goes on in the background and records its result");
+            log.warn("not finished yet; it goes on in the background and records its result");
             return Ok(());
         }
         Ok(task::RunOutcome::Finished(result)) => {
@@ -676,13 +777,17 @@ fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<(), String>
                         "selection: {}",
                         v["selection"]["reason"].as_str().unwrap_or("")
                     ));
-                    log.end(&describe_run(&v));
+                    if corrected(&v) {
+                        log.end(&describe_run(&v));
+                    } else {
+                        log.warn(&describe_run(&v));
+                    }
                     return Ok(());
                 }
                 // nts-time ran (its own exit codes) but recorded nothing, or the scheduler
                 // has not reported yet: not proof that the task cannot run.
                 None if matches!(result, 0..=3) || task::is_scheduler_status(result) => {
-                    log.end("finished without recording a result; it runs again at the next scheduled time");
+                    log.warn("finished without recording a result; it runs again at the next scheduled time");
                     return Ok(());
                 }
                 None => {
@@ -692,7 +797,7 @@ fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<(), String>
         }
     };
     log.detail(&format!("first run: {failure}"));
-    log.end("failed");
+    log.fail("failed");
     let put_back = put_windows_sync_back(p, checker, log);
     Err(format!("{failure}. {put_back}"))
 }
@@ -719,7 +824,7 @@ fn put_windows_sync_back(p: &Paths, checker: &Checker, log: &mut Log) -> String 
             "Windows time sync was turned back on with your original settings; uninstall nts-time from Settings > Apps to remove the rest".into()
         }
         Err(e) => {
-            log.end(&format!("failed ({e})"));
+            log.fail(&format!("failed ({e})"));
             "Windows time sync could not be turned back on; uninstall nts-time from Settings > Apps to restore it".into()
         }
     }
@@ -741,7 +846,7 @@ fn quiesce_task(log: &mut Log) -> Result<bool, String> {
     let waited = wait_for_current_run(log);
     if let Err(e) = &waited {
         if log.open {
-            log.end("failed");
+            log.fail("failed");
         }
         if was_on && let Err(e2) = task::set_enabled(task::FOLDER, task::NAME, true) {
             log.detail(&format!("could not turn the task back on after {e}: {e2}"));
@@ -776,7 +881,7 @@ fn wait_for_current_run(log: &mut Log) -> Result<(), String> {
     }
     match crate::clock::prepare() {
         Ok(()) => log.end("stopped it and reset the clock rate"),
-        Err(e) => log.end(&format!("stopped it; could not reset the clock rate ({e})")),
+        Err(e) => log.warn(&format!("stopped it; could not reset the clock rate ({e})")),
     }
     Ok(())
 }
@@ -847,6 +952,11 @@ fn check_failure(run: &crate::Run, code: i32, max_offset: f64) -> String {
 }
 
 /// One line of runs.jsonl in words, such as "clock corrected by 6.9 ms, gradually over 14 s".
+/// Whether the run set the clock (or found it accurate), rather than refusing to.
+fn corrected(v: &serde_json::Value) -> bool {
+    v["action_detail"]["kind"].is_string()
+}
+
 fn describe_run(v: &serde_json::Value) -> String {
     let detail = &v["action_detail"];
     let requested = detail["requested"].as_f64().unwrap_or(0.0);
@@ -991,13 +1101,16 @@ fn run_since(log: &Path, offset: u64) -> Option<serde_json::Value> {
         .find_map(|l| serde_json::from_str(l).ok())
 }
 
-fn uninstall() -> Result<(), String> {
+fn uninstall(window: Option<gui::Sink>) -> Result<bool, String> {
     println!("nts-time {} uninstall", env!("CARGO_PKG_VERSION"));
     println!();
-    let mut log = Log::default();
+    let mut log = Log {
+        window,
+        ..Log::default()
+    };
     let result = uninstall_steps(&mut log);
     if log.open {
-        log.end("failed");
+        log.fail("failed");
     }
     println!();
     match &result {
@@ -1013,11 +1126,15 @@ fn uninstall() -> Result<(), String> {
                 ));
             }
         }
-        Err(e) => log.say(&format!(
-            "Uninstall stopped: {e}\nRun it again from Settings > Apps once the problem is fixed."
-        )),
+        Err(e) => {
+            let again = "Run it again from Settings > Apps once the problem is fixed.";
+            log.say_in_window(
+                &format!("Uninstall stopped: {e}\n{again}"),
+                &format!("{} {again}", sentence(e)),
+            );
+        }
     }
-    result.map(|_| ())
+    result
 }
 
 /// Returns false when there was nothing to uninstall.
@@ -1076,7 +1193,7 @@ fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
                 }
             }
             Err(e) => {
-                log.end("failed");
+                log.fail("failed");
                 return Err(format!("{e}. {}", keep_nts_time(was_in_charge, log)));
             }
         }
@@ -1092,7 +1209,7 @@ fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
     log.begin("Removing nts-time from Settings > Apps");
     match w32time::Key::delete_tree(UNINSTALL_KEY) {
         Ok(()) => log.end("done"),
-        Err(e) => log.end(&format!("could not ({e})")),
+        Err(e) => log.warn(&format!("could not ({e})")),
     }
 
     // The settings are back; a service that will not start now (for example because the
@@ -1103,7 +1220,7 @@ fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
             log.detail(&transcript);
             log.end("done")
         }
-        Err(e) => log.end(&format!("not done ({e}); the settings are restored")),
+        Err(e) => log.warn(&format!("not done ({e}); the settings are restored")),
     }
 
     // The program last, and only the program, never the directory tree: anything else in
@@ -1112,7 +1229,7 @@ fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
     log.begin("Removing the program");
     match remove_program(&p, log) {
         Ok(outcome) => log.end(&outcome),
-        Err(e) => log.end(&format!(
+        Err(e) => log.warn(&format!(
             "could not ({e}); delete {} by hand",
             p.bin_dir.display()
         )),
@@ -1318,6 +1435,36 @@ mod tests {
         assert_eq!(
             ago(&serde_json::json!({"started_unix": now - 7_300.0})),
             "2 hours ago"
+        );
+    }
+
+    #[test]
+    fn window_text_reads_as_sentences() {
+        assert_eq!(
+            sentence("the scheduled task could not run nts-time"),
+            "The scheduled task could not run nts-time."
+        );
+        assert_eq!(sentence("Done."), "Done.");
+        assert_eq!(sentence(""), "");
+        let run = |answered: &[bool], agree: usize| {
+            serde_json::json!({
+                "servers": answered.iter().map(|&a| serde_json::json!({
+                    "best": if a { serde_json::json!({"offset": 0.0}) } else { serde_json::Value::Null }
+                })).collect::<Vec<_>>(),
+                "selection": { "truechimers": vec!["x"; agree] },
+            })
+        };
+        assert_eq!(
+            servers_summary(&run(&[true; 8], 8)).unwrap(),
+            "8 of 8 agree"
+        );
+        assert_eq!(
+            servers_summary(&run(&[true, true, true, false], 3)).unwrap(),
+            "3 of 3 that answered agree (1 did not answer)"
+        );
+        assert_eq!(
+            servers_summary(&run(&[false, false], 0)).unwrap(),
+            "none answered"
         );
     }
 

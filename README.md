@@ -16,38 +16,19 @@ Quick start
 -----------
 
 1. Download `nts-time-<version>-windows-x64.exe` from the [latest release][releases].
-2. Double-click it. It says what installing changes and asks <samp>Install nts-time now? [y/N]</samp>.
-3. Answer <kbd>y</kbd> and approve the Windows administrator prompt. Setup continues in a new window:
+2. Double-click it and approve the Windows administrator prompt. Setup shows each step as it goes:
 
-```text
-nts-time 0.1.0 setup
+<p align="center"><img src="assets/setup-window.png" width="560" alt="The nts-time setup window: seven steps, each marked done, under the heading 'nts-time is installed'"></p>
 
-  Checking time servers... 8 of 8 agree; this PC's clock is 5.9 ms ahead
-  Backing up Windows time settings... done
-  Copying nts-time to Program Files... done
-  Adding nts-time to Settings > Apps... done
-  Scheduling nts-time to run at startup and every 15 minutes... done
-  Turning off Windows time sync... done
-  Running the first sync... clock corrected by 6.9 ms, gradually over 14 s
-
-nts-time is installed and will keep this PC's clock accurate.
-To uninstall: find nts-time in Settings > Apps, then choose Uninstall.
-Details: C:\ProgramData\nts-time\install.log
-
-Press Enter to close this window.
-```
-
-If the servers don't answer or don't agree, setup stops at the first step, before Windows' time settings are touched. If a later step fails after Windows time sync was turned off, or the first scheduled run cannot start nts-time, setup turns Windows time sync back on with your original settings; a failed reinstall leaves the previous installation running. That's it: nts-time now re-syncs at boot and every 15&nbsp;minutes, and appears in **Settings &rarr; Apps**. Double-clicking it again shows when it last synced.
+If the servers don't answer or don't agree, setup stops at the first step, before Windows' time settings are touched. If a later step fails after Windows time sync was turned off, or the first scheduled run cannot start nts-time, setup turns Windows time sync back on with your original settings; a failed reinstall leaves the previous installation running. The window can't be closed while setup is changing things. That's it: nts-time now re-syncs at boot and every 15&nbsp;minutes, and appears in **Settings &rarr; Apps**. Double-clicking it again shows when it last synced, with buttons to update to the file you double-clicked or to uninstall.
 
 The release isn't code-signed yet, so Windows may first show <samp>Windows protected your PC</samp>: choose **More info** &rarr; **Run anyway**, after [verifying the download](#verify).
 
 From a terminal instead, where it also prints the full per-server report:
 
 ```powershell
-.
-ts-time-<version>-windows-x64.exe              # look first: report only
-.
-ts-time-<version>-windows-x64.exe install      # asks for administrator approval
+.\nts-time-<version>-windows-x64.exe              # look first: report only
+.\nts-time-<version>-windows-x64.exe install      # asks for administrator approval
 ```
 
 ```text
@@ -89,7 +70,7 @@ Invoke-WebRequest "https://github.com/johnzfitch/nts-time/releases/download/$v/$
 Expand-Archive $zip -DestinationPath . -Force
 cd ($zip -replace '\.zip$')
 Get-ChildItem | Unblock-File   # the scripts are unsigned
-.\install.ps1 -DryRun          # look first (changes nothing)
+.\install.ps1 -DryRun          # look first
 .\install.ps1
 ```
 
@@ -104,7 +85,7 @@ Needs a Rust toolchain (MSVC target) from [rustup.rs](https://rustup.rs).
 git clone https://github.com/johnzfitch/nts-time
 cd nts-time
 cargo build --release --locked
-.\target\release\nts-time.exe            # look first (changes nothing)
+.\target\release\nts-time.exe            # look first
 .\target\release\nts-time.exe install
 ```
 
@@ -302,7 +283,7 @@ Uninstall
 & "$env:ProgramFiles\nts-time\nts-time.exe" uninstall   # or .\uninstall.ps1 from the release zip
 ```
 
-This restores W32Time from your backup (or sets the Windows defaults if there's no backup and Windows time sync is still off), then removes the task, the program and the Settings &rarr; Apps entry, and resyncs. If a sync is running it waits for it to finish first. If W32Time can't be restored, nts-time is left in charge so the clock keeps syncing, and you can run the uninstall again; running it after it has finished changes nothing. A running program can't delete itself, so when the uninstall is started from the installed copy it is renamed and removed at the next restart; installing again before then is fine. Logs in `%ProgramData%\nts-time` are kept, and so is anything else next to the program, such as `--slew-test` results; delete those folders yourself if you don't want them.
+This restores W32Time from your backup (or sets the Windows defaults if there's no backup and Windows time sync is still off), then removes the task, the program and the Settings &rarr; Apps entry, and resyncs. If a sync is running it waits for it to finish first. If W32Time can't be restored, nts-time is left in charge so the clock keeps syncing, and you can run the uninstall again. A running program can't delete itself, so when the uninstall is started from the installed copy it is renamed and removed at the next restart; installing again before then is fine. Logs in `%ProgramData%\nts-time` are kept, and so is anything else next to the program, such as `--slew-test` results; delete those folders yourself if you don't want them.
 
 Limitations
 -----------
