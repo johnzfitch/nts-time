@@ -239,7 +239,7 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// The same task install.ps1 registers: SYSTEM, at boot (after 1 min) and every
+/// The same task 0.1.0's install.ps1 registered: SYSTEM, at boot (after 1 min) and every
 /// `interval_minutes`, at most one instance, 30 min limit, also on battery.
 pub fn definition(
     command: &str,

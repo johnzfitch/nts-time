@@ -96,14 +96,21 @@ function Assert-Uninstalled($Original) {
 }
 
 $runs = Join-Path $dataDir 'runs.jsonl'
-$script:runLines = 0
+# By start time, not by counting lines: a run on the first of a month starts a new log.
+$script:lastStarted = 0.0
+function Get-LastRun {
+    if (-not (Test-Path -LiteralPath $runs)) { return $null }
+    $lines = @(Get-Content -LiteralPath $runs)
+    if ($lines.Count -eq 0) { return $null }
+    $lines[-1] | ConvertFrom-Json
+}
+
 # Each install ends with a real run of the task: a new --apply line must have appeared.
 function Assert-FreshRun([string]$Step) {
-    Assert-True (Test-Path -LiteralPath $runs) "${Step}: the first scheduled run wrote no log line"
-    $lines = @(Get-Content -LiteralPath $runs)
-    Assert-True ($lines.Count -gt $script:runLines) "${Step}: the task did not run (no new line in runs.jsonl)"
-    $script:runLines = $lines.Count
-    $last = $lines[-1] | ConvertFrom-Json
+    $last = Get-LastRun
+    Assert-True ($null -ne $last) "${Step}: the first scheduled run wrote no log line"
+    Assert-True ([double]$last.started_unix -gt $script:lastStarted) "${Step}: the task did not run (no new line in runs.jsonl)"
+    $script:lastStarted = [double]$last.started_unix
     Assert-True ($last.apply -eq $true) "${Step}: the scheduled run did not run with --apply"
     Write-Output "${Step} scheduled run: $($last.action)"
 }
@@ -158,14 +165,37 @@ if ($FaultExe) {
     Assert-True ($LASTEXITCODE -eq 0) "uninstall with the fault build exited $LASTEXITCODE"
     Assert-Uninstalled $original
     Write-Output "Failure paths: $script:checks assertions passed"
-    # The fault build's runs are in the log too; only lines from here on count below.
-    if (Test-Path -LiteralPath $runs) { $script:runLines = @(Get-Content -LiteralPath $runs).Count }
+    # The fault build's runs are in the log too; only runs from here on count below.
+    $prior = Get-LastRun
+    if ($prior) { $script:lastStarted = [double]$prior.started_unix }
 }
 
+# 0. A log left from last month: the first scheduled run closes it off into a zip beside it
+#    and starts a new one, and setup still finds that run's result.
+$lastMonth = [DateTimeOffset]::UtcNow.AddDays(-40)
+$planted = '{"version":"e2e","started_unix":' + $lastMonth.ToUnixTimeSeconds() + ',"apply":true,"action":"planted by the end-to-end test"}'
+New-Item -ItemType Directory -Force $dataDir | Out-Null
+Get-ChildItem -LiteralPath $dataDir -Filter 'runs*' | Remove-Item -Force
+Set-Content -LiteralPath $runs -Value $planted -Encoding ascii
+# Owned by Administrators, as a file nts-time wrote would be; setup refuses other owners.
+icacls $runs /setowner '*S-1-5-32-544' | Out-Null
+$archive = Join-Path $dataDir ("runs-{0:yyyy-MM}.zip" -f $lastMonth.UtcDateTime)
+
 # 1. Install from the build directory, as a user would from Downloads.
-& $Exe install --interval 30
+$output = & $Exe install --interval 30 | Out-String
+Write-Output $output
 Assert-True ($LASTEXITCODE -eq 0) "install exited $LASTEXITCODE"
 Assert-Installed 30
+Assert-True ($output -match 'Running the first sync\.\.\. (clock|not corrected)') 'setup did not report the first run''s result'
+Assert-True (Test-Path -LiteralPath $archive) "last month's log was not zipped to $archive"
+$zipped = Join-Path $env:RUNNER_TEMP 'nts-time-archive'
+Expand-Archive -LiteralPath $archive -DestinationPath $zipped -Force
+Assert-True ((Get-Content -Raw (Join-Path $zipped ("runs-{0:yyyy-MM}.jsonl" -f $lastMonth.UtcDateTime))).Trim() -eq $planted) 'the zip does not hold last month''s log'
+$live = @(Get-Content -LiteralPath $runs)
+Assert-True ($live.Count -eq 1 -and ($live[0] | ConvertFrom-Json).version -ne 'e2e') "the new log should hold only the new run, has $($live.Count) line(s)"
+# log_rotation is only present when something went wrong.
+$problem = ($live[0] | ConvertFrom-Json).PSObject.Properties['log_rotation']
+Assert-True ($null -eq $problem) "the run reported a rotation problem: $(if ($problem) { $problem.Value })"
 # The task must really have run, as SYSTEM, with --apply: the account argument and the start
 # boundary are only proven by a run, not by the stored definition.
 Assert-FreshRun 'install'
@@ -196,7 +226,7 @@ Assert-True (@($renames | Where-Object { $_ -like "*$($pending[0].Name)" }).Coun
 Assert-True ($LASTEXITCODE -eq 0) "second uninstall exited $LASTEXITCODE"
 Assert-Uninstalled $original
 
-# Steps 4 and 5 start with Secure Time Seeding set, which the PowerShell fallback restores.
+# Steps 4 and 5 start with Secure Time Seeding set, which uninstall must put back as it was.
 Set-ItemProperty $w32Config -Name UtilizeSslTimeData -Type DWord -Value 1
 $original = Get-W32TimeState
 
@@ -208,8 +238,10 @@ Assert-FreshRun 'install after uninstall'
 $renames = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations).PendingFileRenameOperations
 Assert-True (@($renames | Where-Object { $_ -like '*\nts-time.exe' }).Count -eq 0) 'the reinstalled program is scheduled for deletion'
 
-# 5. The PowerShell fallback undoes an installation made by the program.
-& (Join-Path $PSScriptRoot '..\uninstall.ps1')
+# 5. Uninstall with the downloaded copy, which is not the running program and deletes the
+#    installed one outright.
+& $Exe uninstall
+Assert-True ($LASTEXITCODE -eq 0) "uninstall with the download exited $LASTEXITCODE"
 Assert-Uninstalled $original
 
 Write-Output "Self-install end-to-end: $script:checks assertions passed"

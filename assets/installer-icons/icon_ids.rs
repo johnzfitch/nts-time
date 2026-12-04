@@ -1,5 +1,6 @@
 //! Win32 resource IDs and `ImageList` indices for the `nts-time` installer icon set.
-//! Matches `resource_ids.h` and `nts-time-icons.rc`.
+//! Matches `resource_ids.h`. build.rs embeds the icons and strips the setup window uses;
+//! the full set is cut from `assets/nts-time-installer-icons.png`.
 
 /// Total number of icons in the installer icon set and each `ImageList` strip.
 pub const ICON_COUNT: usize = 20;

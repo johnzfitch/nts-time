@@ -1,6 +1,6 @@
 //! Windows' own time service (W32Time): saving its settings, turning its sync off, and
-//! putting it back. The backup file format is the one `install.ps1` writes, so either
-//! installer can undo the other's installation.
+//! putting it back. The backup file format is the one 0.1.0's `install.ps1` wrote, so this
+//! program also undoes an installation made by those scripts.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -27,7 +27,7 @@ pub const PARAMETERS: &str = r"SYSTEM\CurrentControlSet\Services\W32Time\Paramet
 pub const CONFIG: &str = r"SYSTEM\CurrentControlSet\Services\W32Time\Config";
 pub const TASK_FOLDER: &str = r"\Microsoft\Windows\Time Synchronization";
 const SERVICE: &str = "W32Time";
-/// uninstall.ps1 refuses bigger backups; a real one is a few hundred bytes.
+/// Bigger backups are refused; a real one is a few hundred bytes.
 pub const MAX_BACKUP_BYTES: u64 = 65_536;
 
 // ---------------------------------------------------------------- registry
@@ -349,7 +349,7 @@ pub struct TaskEntry {
     pub state: String,
 }
 
-/// The settings install.ps1 saves before it turns W32Time's sync off.
+/// The settings saved before W32Time's sync is turned off.
 #[derive(Serialize, Debug)]
 pub struct Backup {
     pub saved: String,
@@ -395,7 +395,7 @@ pub struct Restore {
     pub enable_tasks: Vec<String>,
 }
 
-/// Port of `ConvertTo-ValidatedW32TimeBackup`. Uninstall runs elevated and writes these values
+/// As 0.1.0's `ConvertTo-ValidatedW32TimeBackup` did. Uninstall runs elevated and writes these values
 /// to the W32Time registry keys and to the service and task configuration. The backup's ACL
 /// is checked before it is read; this is the second line of defence: only the kinds of value
 /// Windows itself stores there are accepted. Like PowerShell's `-in`, the known names match
@@ -576,7 +576,6 @@ pub fn restart_and_resync() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     const GOOD: &str = r#"{ "saved": "2026-11-12T15:34:52.6354131-08:00", "Type": "NTP", "NtpServer": "time.windows.com,0x9",
   "UtilizeSslTimeData": 1, "StartType": "Manual",
@@ -739,10 +738,8 @@ mod tests {
     }
 
     #[test]
-    fn the_powershell_fallback_accepts_a_rust_written_backup() {
-        // uninstall.ps1 stays in the release for now, so it must be able to undo an install
-        // made by this program. Runs the real validator from install-security.ps1, on the
-        // registry's own lower-case spelling, which both validators must accept.
+    fn a_backup_written_here_reads_back() {
+        // In the registry's own lower-case spelling, which the reader must accept.
         let b = Backup {
             saved: "2026-11-29T10:00:00.0000000Z".into(),
             kind: Some("ntp".into()),
@@ -754,39 +751,12 @@ mod tests {
                 state: "Ready".into(),
             }],
         };
-        let path =
-            std::env::temp_dir().join(format!("nts-time-backup-test-{}.json", std::process::id()));
-        std::fs::write(&path, serde_json::to_string_pretty(&b).unwrap()).unwrap();
-        let script = format!(
-            ". '{}'; $r = ConvertTo-ValidatedW32TimeBackup -Backup (Get-Content -Raw -LiteralPath '{}' | ConvertFrom-Json); \
-             if ($r.Type -ne 'NTP' -or $r.StartType -ne 'Manual' -or $r.NtpServer -ne 'time.windows.com,0x9' -or \
-             $r.UtilizeSslTimeData -ne 1 -or (@($r.EnableTasks) -join ',') -ne 'ForceSynchronizeTime') {{ exit 3 }}",
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("install-security.ps1")
-                .display(),
-            path.display()
-        );
-        let powershell =
-            super::super::os::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe");
-        let status = std::process::Command::new(powershell)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &script,
-            ])
-            .status()
-            .unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "install-security.ps1 rejected the Rust backup"
-        );
-        assert_eq!(validate(&text).unwrap().kind, "NTP");
+        let r = validate(&serde_json::to_string_pretty(&b).unwrap()).unwrap();
+        assert_eq!(r.kind, "NTP");
+        assert_eq!(r.ntp_server.as_deref(), Some("time.windows.com,0x9"));
+        assert_eq!(r.utilize_ssl_time_data, Some(1));
+        assert_eq!(r.start_type, "Manual");
+        assert_eq!(r.enable_tasks, ["ForceSynchronizeTime"]);
     }
 
     #[test]

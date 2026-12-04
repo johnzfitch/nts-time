@@ -35,23 +35,6 @@ jobs:
       - name: Test
         run: cargo test --release --locked
 
-      - name: Installer security tests (Windows PowerShell 5.1)
-        shell: powershell
-        run: .\tests\install-security.Tests.ps1
-
-      - name: Installer security tests (PowerShell 7)
-        shell: pwsh
-        run: .\tests\install-security.Tests.ps1
-
-      # Runners are elevated, so these also create a protected directory and read its ACL back.
-      - name: Installer filesystem tests (Windows PowerShell 5.1)
-        shell: powershell
-        run: .\tests\install-security.Filesystem.Tests.ps1
-
-      - name: Installer filesystem tests (PowerShell 7)
-        shell: pwsh
-        run: .\tests\install-security.Filesystem.Tests.ps1
-
       - name: Build
         run: cargo build --release --locked
 
@@ -72,7 +55,7 @@ jobs:
       # The runner is disposable and elevated: first a failure at each risky step of install
       # and uninstall (each must leave a working time source), then install, reinstall,
       # uninstall with the installed copy, uninstall again, reinstall, and uninstall with the
-      # PowerShell fallback, checking each state.
+      # downloaded copy, checking each state.
       - name: Self-install end-to-end (changes this runner)
         shell: pwsh
         run: .\tests\self-install.e2e.ps1 -Exe target\release\nts-time.exe -FaultExe target\faults\release\nts-time.exe
@@ -83,13 +66,14 @@ jobs:
           $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $dir = "nts-time-$v-windows-x64"
           New-Item -ItemType Directory $dir | Out-Null
-          Copy-Item target\release\nts-time.exe, install.ps1, install-security.ps1, uninstall.ps1, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY.md $dir
+          Copy-Item target\release\nts-time.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY.md $dir
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           # The program on its own is the installer: download, double-click, approve.
           Copy-Item target\release\nts-time.exe "$dir.exe"
           $files = @("$dir.zip", "$dir.exe")
-          $files | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), (Split-Path $_ -Leaf) } |
-            Set-Content -Encoding ascii SHA256SUMS.txt
+          # LF line endings, so `sha256sum -c` reads it on Linux and macOS too.
+          $sums = $files | ForEach-Object { "{0}  {1}`n" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), (Split-Path $_ -Leaf) }
+          [IO.File]::WriteAllText("$PWD\SHA256SUMS.txt", -join $sums, [Text.Encoding]::ASCII)
           Get-Content SHA256SUMS.txt
           "ZIP=$dir.zip" >> $env:GITHUB_ENV
           "EXE=$dir.exe" >> $env:GITHUB_ENV
