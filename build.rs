@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=resources/nts-time.manifest");
-    println!("cargo:rerun-if-changed=assets/installer-icons/ico/app_logo.ico");
+    println!("cargo:rerun-if-changed=assets/installer-icons/ico");
+    println!("cargo:rerun-if-changed=assets/installer-icons/imagelist");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -38,6 +39,16 @@ fn main() {
 // icon Explorer, the taskbar and Settings > Apps ("nts-time.exe,0") show.
 101 ICON "{icon}"
 1 24 "{manifest}"
+
+// The window's header icons once setup or uninstall has finished, and its row icons
+// (IDB_IMAGELIST_20 to _48: the strips for 100 % to 200 % scaling).
+116 ICON "{kit}\\ico\\status_success.ico"
+117 ICON "{kit}\\ico\\status_warning.ico"
+118 ICON "{kit}\\ico\\status_error.ico"
+202 BITMAP "{kit}\\imagelist\\imagelist-20.bmp"
+203 BITMAP "{kit}\\imagelist\\imagelist-24.bmp"
+204 BITMAP "{kit}\\imagelist\\imagelist-32.bmp"
+205 BITMAP "{kit}\\imagelist\\imagelist-48.bmp"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION {numeric}
@@ -75,6 +86,7 @@ END
                 .join("app_logo.ico")
         ),
         manifest = path(root.join("resources").join("nts-time.manifest")),
+        kit = path(root.join("assets").join("installer-icons")),
     );
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("nts-time.rc");
     std::fs::write(&out, rc).unwrap();

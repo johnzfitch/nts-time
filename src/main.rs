@@ -627,11 +627,15 @@ fn main() {
     ) {
         std::process::exit(install::command(&args));
     }
-    // Double-clicked in Explorer (a console of its own, someone at the keyboard): explain and
-    // offer to install, or show the last sync when installed. Every other way of starting it
-    // without arguments behaves as before.
-    if args.is_empty() && install::os::owns_interactive_console() {
+    // Double-clicked in Explorer: install, with the administrator prompt as the one
+    // question, or show the installed copy's state in a window. Every other way of starting
+    // it without arguments (a terminal, a script) prints the report as before.
+    if args.is_empty() && install::os::wants_window() {
         std::process::exit(install::interactive());
+    }
+    #[cfg(feature = "fault-injection")]
+    if args.len() == 2 && args[0] == "--window-preview" {
+        std::process::exit(install::gui::preview(&args[1]));
     }
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         println!("nts-time {}", env!("CARGO_PKG_VERSION"));
