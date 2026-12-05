@@ -57,26 +57,6 @@ Or compare against the release's `SHA256SUMS.txt`:
 </details>
 
 <details>
-<summary><b>Install with the PowerShell scripts instead</b></summary>
-
-The release zip still carries the original scripts. They make the same changes and checks, and either way of installing can be undone by the other.
-
-<kbd><kbd>Win</kbd>+<kbd>X</kbd></kbd> &rarr; **Terminal (Admin)**, then:
-
-```powershell
-$v = (Invoke-RestMethod https://api.github.com/repos/johnzfitch/nts-time/releases/latest).tag_name
-$zip = "nts-time-$($v.TrimStart('v'))-windows-x64.zip"
-Invoke-WebRequest "https://github.com/johnzfitch/nts-time/releases/download/$v/$zip" -OutFile $zip
-Expand-Archive $zip -DestinationPath . -Force
-cd ($zip -replace '\.zip$')
-Get-ChildItem | Unblock-File   # the scripts are unsigned
-.\install.ps1 -DryRun          # look first
-.\install.ps1
-```
-
-</details>
-
-<details>
 <summary><b>Build from source instead</b></summary>
 
 Needs a Rust toolchain (MSVC target) from [rustup.rs](https://rustup.rs).
@@ -102,18 +82,18 @@ Everything it touches is listed here, and uninstalling reverses all of it.
 
 | | Before | After |
 |:--|:--|:--|
-| Time source | W32Time, plain NTP to `time.windows.com` | `nts-time.exe` over NTS, 5 independent operators |
+| Time source | W32Time, plain NTP to `time.windows.com` | `nts-time.exe` over NTS, 8 independent operators |
 | W32Time `Parameters\Type` | `NTP` | `NoSync` |
 | W32Time Secure Time Seeding[^sts] (`Config\UtilizeSslTimeData`) | `1` | `0` |
 | Tasks `\Microsoft\Windows\Time Synchronization\*` | Ready | Disabled |
 | New scheduled task | &mdash; | `\nts-time\Sync`, runs as SYSTEM at boot (+1&nbsp;min) and every 15&nbsp;min |
 | Program | &mdash; | `%ProgramFiles%\nts-time\nts-time.exe` |
-| Data | &mdash; | `%ProgramData%\nts-time\` (log, backup; writable by SYSTEM and Administrators only) |
+| Data | &mdash; | `%ProgramData%\nts-time\` (run log, monthly archives, backup; writable by SYSTEM and Administrators only) |
 | Settings &rarr; Apps | &mdash; | *nts-time* entry (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time`) |
 
 Your original W32Time settings are saved once, to `%ProgramData%\nts-time\w32time-backup.json`, before anything changes. A reinstall never overwrites that backup.
 
-Before writing anything, the installer checks the program and data directories and every file and folder already inside them, not only the files it writes. It refuses reparse points (including junctions and symbolic links), untrusted owners, and files or directories writable by untrusted principals. Existing SYSTEM, Administrators, and Windows TrustedInstaller permissions are trusted. Installed directories receive a protected ACL granting SYSTEM and Administrators full access and Users read/execute access. Uninstalling makes the same checks before it reads the backup, and only writes back the kinds of value Windows stores in those settings. The program and the PowerShell scripts implement the same checks; if you use the scripts, keep `install-security.ps1` next to `install.ps1` and `uninstall.ps1`.
+Before writing anything, the installer checks the program and data directories and every file and folder already inside them, not only the files it writes. It refuses reparse points (including junctions and symbolic links), untrusted owners, and files or directories writable by untrusted principals. Existing SYSTEM, Administrators, and Windows TrustedInstaller permissions are trusted. Installed directories receive a protected ACL granting SYSTEM and Administrators full access and Users read/execute access. Uninstalling makes the same checks before it reads the backup, and only writes back the kinds of value Windows stores in those settings.
 
 The elevated installer only loads system DLLs from `System32`, never from the folder it was started from (such as Downloads), and copies itself into Program Files from its own image, so the program installed is the one you approved.
 
@@ -130,12 +110,13 @@ sequenceDiagram
     autonumber
     participant T as nts-time.exe (SYSTEM task)
     participant KE as Server :4460 (NTS-KE)
-    participant N as Server :123 (NTP)
+    participant N as NTP server (host and port named by NTS-KE, else same host :123)
     T->>KE: TLS 1.3, ALPN "ntske/1", certificate checked by Windows
-    KE-->>T: AEAD keys (exported from TLS) + 8 one-time cookies
-    loop 4 samples, one fresh cookie each
+    KE-->>T: AEAD algorithm + 8 one-time cookies (+ optional NTP host/port)
+    Note over T,KE: both sides derive the two AEAD keys from the TLS session, so no key crosses the wire
+    loop 4 samples, 250 ms apart, one fresh cookie each
         T->>N: NTPv4 + unique ID + cookie, AES-SIV authenticated
-        N-->>T: timestamps, authenticated with the server-to-client key
+        N-->>T: timestamps + a new cookie (unused: the run ends), authenticated with the server-to-client key
     end
     Note over T: keep lowest-delay sample per server, intersect all servers, step or slew
 ```
@@ -174,7 +155,6 @@ Far-away servers add path asymmetry, typically a few milliseconds. The interval 
 
 ```powershell
 .\nts-time.exe install --servers "time.cloudflare.com=cloudflare,ohio.time.system76.com=system76,nts.netnod.se=netnod,ptbtime2.ptb.de=ptb"
-# or, with the scripts: .\install.ps1 -Servers "..."
 ```
 
 Hostnames and operator names are case-insensitive. Empty entries, duplicate hostnames (including case/trailing-dot variants), and impossible operator quorums are rejected before network access or clock changes. Operator names must use letters, digits, `.`, `_`, `-`, or `:`. Assign operator groups accurately: the client cannot determine whether different DNS names belong to the same operator.
@@ -203,7 +183,7 @@ Reference
 
 Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>64</samp> bad arguments.
 
-`nts-time install` takes `--servers` and `--interval MINUTES` (1&ndash;1440, default 15); `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it. `install.ps1` takes `-Servers`, `-IntervalMinutes` (default 15) and `-DryRun`.
+`nts-time install` takes `--servers` and `--interval MINUTES` (1&ndash;1440, default 15); `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it.
 
 Use `--version` and `--slew-test` on their own. Combining a diagnostic option with other flags is rejected, so a command such as `--slew-test --version` cannot accidentally move the clock.
 
@@ -212,7 +192,7 @@ Use `--version` and `--slew-test` on their own. Combining a diagnostic option wi
 <details>
 <summary><b>Reading the log</b></summary>
 
-Every run is one line in `%ProgramData%\nts-time\runs.jsonl`, about 2&nbsp;KB per run (roughly 70&nbsp;MB a year at 15-minute runs). Summary:
+Every run is one line in `%ProgramData%\nts-time\runs.jsonl`, about 10&nbsp;KB with every sample from every server. On the first run of each month (UTC) the previous month's file is zipped to `runs-YYYY-MM.zip` beside it, about 5&nbsp;MB, which Explorer opens like a folder; a log that reaches 100&nbsp;MB first is zipped early. Once the archives together pass 1&nbsp;GB the oldest are deleted, which at 15-minute runs takes well over a decade. Summary of the latest runs:
 
 ```powershell
 Get-Content $env:ProgramData\nts-time\runs.jsonl -Tail 10 | ForEach-Object {
@@ -251,8 +231,6 @@ w32tm /stripchart /computer:time.nist.gov /dataonly /samples:3
   <dd>The UAC prompt was cancelled. Installing and uninstalling need administrator rights; the report-only run doesn't.</dd>
   <dt><samp>SeSystemtimePrivilege not held</samp></dt>
   <dd><code>--apply</code> was run without admin rights. The scheduled task runs as SYSTEM, so this only happens when you run it by hand.</dd>
-  <dt>Scripts won't run (<samp>&hellip; is not digitally signed</samp>)</dt>
-  <dd>Run <code>Get-ChildItem | Unblock-File</code> in the unpacked folder, or start it with <code>powershell -ExecutionPolicy Bypass -File .\install.ps1</code>.</dd>
 </dl>
 
 </details>
@@ -280,10 +258,10 @@ Uninstall
 **Settings &rarr; Apps** (*Installed apps* on Windows&nbsp;11, *Apps &amp; features* on Windows&nbsp;10) &rarr; **nts-time** &rarr; **Uninstall**, or from a terminal:
 
 ```powershell
-& "$env:ProgramFiles\nts-time\nts-time.exe" uninstall   # or .\uninstall.ps1 from the release zip
+& "$env:ProgramFiles\nts-time\nts-time.exe" uninstall
 ```
 
-This restores W32Time from your backup (or sets the Windows defaults if there's no backup and Windows time sync is still off), then removes the task, the program and the Settings &rarr; Apps entry, and resyncs. If a sync is running it waits for it to finish first. If W32Time can't be restored, nts-time is left in charge so the clock keeps syncing, and you can run the uninstall again. A running program can't delete itself, so when the uninstall is started from the installed copy it is renamed and removed at the next restart; installing again before then is fine. Logs in `%ProgramData%\nts-time` are kept, and so is anything else next to the program, such as `--slew-test` results; delete those folders yourself if you don't want them.
+This restores W32Time from your backup (or sets the Windows defaults if there's no backup and Windows time sync is still off), then removes the task, the program and the Settings &rarr; Apps entry, and resyncs. If a sync is running it waits for it to finish first. If W32Time can't be restored, nts-time is left in charge so the clock keeps syncing, and you can run the uninstall again. A running program can't delete itself, so when the uninstall is started from the installed copy it is renamed and removed at the next restart; installing again before then is fine. An installation made with the PowerShell scripts of 0.1.0 is uninstalled the same way. Logs in `%ProgramData%\nts-time` are kept, and so is anything else next to the program, such as `--slew-test` results; delete those folders yourself if you don't want them.
 
 Limitations
 -----------

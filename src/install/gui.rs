@@ -12,22 +12,23 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_3DFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW, DT_CALCRECT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
-    GetMonitorInfoW, GetSysColor, GetSysColorBrush, HDC, HFONT, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ReleaseDC, SelectObject,
-    SetBkColor, SetTextColor,
+    BeginPaint, COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateFontIndirectW,
+    DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetSysColor, GetSysColorBrush, HDC,
+    HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    ReleaseDC, SelectObject, SetBkColor, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    BCM_SETSHIELD, HIMAGELIST, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX, ImageList_Destroy, ImageList_LoadImageW, InitCommonControlsEx,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH,
-    LVM_GETITEMCOUNT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMTEXTW, LVM_SETITEMW,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT,
-    LVS_SHAREIMAGELISTS, LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL, LoadIconWithScaleDown,
-    PBM_SETMARQUEE, PBS_MARQUEE, PROGRESS_CLASSW, WC_LISTVIEWW,
+    BCM_SETSHIELD, DRAWITEMSTRUCT, HIMAGELIST, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
+    ICC_STANDARD_CLASSES, ILD_TRANSPARENT, INITCOMMONCONTROLSEX, ImageList_Destroy, ImageList_Draw,
+    ImageList_LoadImageW, InitCommonControlsEx, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT,
+    LVITEMW, LVM_ENSUREVISIBLE, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMTEXTW,
+    LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOCOLUMNHEADER,
+    LVS_OWNERDRAWFIXED, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SINGLESEL, LVSIL_SMALL,
+    LoadIconWithScaleDown, MEASUREITEMSTRUCT, ODT_LISTVIEW, PBM_SETMARQUEE, PBS_MARQUEE,
+    PROGRESS_CLASSW, WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi,
@@ -44,9 +45,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETNONCLIENTMETRICS, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_MEASUREITEM, WM_NCCREATE, WM_PAINT,
+    WM_PRINTCLIENT, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::acl::wide;
@@ -149,7 +150,7 @@ const ID_UNINSTALL: i32 = 103;
 
 /// Layout in device-independent pixels (96 DPI).
 const WIDTH: i32 = 680;
-const HEIGHT: i32 = 470;
+const HEIGHT: i32 = 560;
 const MARGIN: i32 = 20;
 const HEADER_ICON: i32 = 48;
 const GAP: i32 = 12;
@@ -219,6 +220,8 @@ struct State {
     font: HFONT,
     title_font: HFONT,
     images: HIMAGELIST,
+    /// Pixel size of the row icons in `images`.
+    image_px: i32,
     icon: HICON,
 }
 
@@ -253,6 +256,7 @@ impl State {
                 .copied()
                 .rfind(|&(_, s)| s <= want)
                 .unwrap_or(STRIPS[0]);
+            self.image_px = size;
             self.images = ImageList_LoadImageW(
                 instance(),
                 resource(strip),
@@ -370,14 +374,21 @@ impl State {
             "",
             // SHAREIMAGELISTS: the image lists belong to State, which replaces them when the
             // DPI changes and destroys them at the end.
-            LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHAREIMAGELISTS | WS_TABSTOP,
+            // OWNERDRAWFIXED: each row is drawn here, the outcome under the step on a line of
+            // its own (see `draw_row`), so a long outcome has the full width.
+            LVS_REPORT
+                | LVS_NOCOLUMNHEADER
+                | LVS_SINGLESEL
+                | LVS_SHAREIMAGELISTS
+                | LVS_OWNERDRAWFIXED
+                | WS_TABSTOP,
             -1,
         );
         send(
             self.list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
             0,
-            (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP) as isize,
+            (LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize,
         );
         for i in 0..2 {
             let mut column: LVCOLUMNW = unsafe { std::mem::zeroed() };
@@ -563,15 +574,86 @@ impl State {
         }
     }
 
-    /// The labels' column as wide as the longest label, the outcomes' column the rest: no
-    /// sideways scrolling, and an outcome too long to fit shows in full as a tooltip.
+    /// One column as wide as the list: `draw_row` lays out the step and its outcome inside
+    /// it. The second column only holds the outcome text (for screen readers too).
     fn size_columns(&self) {
-        send(self.list, LVM_SETCOLUMNWIDTH, 0, LVSCW_AUTOSIZE as isize);
-        let first = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.list, &mut client) };
-        let rest = (client.right - first - self.px(4)).max(self.px(80));
-        send(self.list, LVM_SETCOLUMNWIDTH, 1, rest as isize);
+        send(self.list, LVM_SETCOLUMNWIDTH, 0, client.right as isize);
+        send(self.list, LVM_SETCOLUMNWIDTH, 1, 0);
+    }
+
+    fn line_height(&self) -> i32 {
+        self.measure(self.font, "Ag", 1_000, DT_SINGLELINE)
+            .1
+            .max(self.px(14))
+    }
+
+    /// Room for the step and its outcome, one line each.
+    fn row_height(&self) -> i32 {
+        2 * self.line_height() + self.px(14)
+    }
+
+    /// A row's icon and the text of one of its columns.
+    fn item(&self, index: usize, column: i32) -> (i32, String) {
+        let mut text = [0u16; 1024];
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        item.mask = LVIF_TEXT | if column == 0 { LVIF_IMAGE } else { 0 };
+        item.iItem = index as i32;
+        item.iSubItem = column;
+        item.pszText = text.as_mut_ptr();
+        item.cchTextMax = text.len() as i32;
+        send(self.list, LVM_GETITEMW, 0, &mut item as *mut _ as isize);
+        let n = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        (item.iImage, String::from_utf16_lossy(&text[..n]))
+    }
+
+    /// The icon, the step on the first line and its outcome in grey on the second; a step
+    /// with no outcome yet is centred on the icon.
+    fn draw_row(&self, d: &DRAWITEMSTRUCT) {
+        let (image, label) = self.item(d.itemID as usize, 0);
+        let (_, outcome) = self.item(d.itemID as usize, 1);
+        let r = d.rcItem;
+        let (pad, line) = (self.px(6), self.line_height());
+        let height = r.bottom - r.top;
+        unsafe {
+            let dc = d.hDC;
+            FillRect(dc, &r, GetSysColorBrush(COLOR_WINDOW));
+            let icon_y = r.top + (height - self.image_px) / 2;
+            ImageList_Draw(
+                self.images,
+                image,
+                dc,
+                r.left + pad,
+                icon_y,
+                ILD_TRANSPARENT,
+            );
+            let old = SelectObject(dc, self.font);
+            SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+            let left = r.left + pad + self.image_px + self.px(10);
+            let mut text_top = r.top + (height - line) / 2;
+            if !outcome.is_empty() {
+                text_top = r.top + (height - 2 * line - self.px(2)) / 2;
+            }
+            let flags = DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+            let mut rect = RECT {
+                left,
+                top: text_top,
+                right: r.right - pad,
+                bottom: text_top + line,
+            };
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            let label = wide(&label);
+            DrawTextW(dc, label.as_ptr(), -1, &mut rect, flags);
+            if !outcome.is_empty() {
+                rect.top += line + self.px(2);
+                rect.bottom = rect.top + line;
+                SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+                let outcome = wide(&outcome);
+                DrawTextW(dc, outcome.as_ptr(), -1, &mut rect, flags);
+            }
+            SelectObject(dc, old);
+        }
     }
 
     fn insert_row(&mut self, image: i32, label: &str, value: &str) -> usize {
@@ -584,7 +666,6 @@ impl State {
         item.pszText = text.as_mut_ptr();
         send(self.list, LVM_INSERTITEMW, 0, &item as *const _ as isize);
         self.set_value(index, value);
-        send(self.list, LVM_ENSUREVISIBLE, index, FALSE as isize);
         index
     }
 
@@ -633,7 +714,9 @@ impl State {
                         label: label.clone(),
                         mark: None,
                     });
-                    self.insert_row(IMG_SYNC_REFRESH, &label, "");
+                    let index = self.insert_row(IMG_SYNC_REFRESH, &label, "");
+                    // Steps arrive while the window is shown: keep the newest in view.
+                    send(self.list, LVM_ENSUREVISIBLE, index, FALSE as isize);
                     self.size_columns();
                 }
                 Event::Progress(text) => {
@@ -820,6 +903,22 @@ unsafe extern "system" fn window_proc(
                 GetSysColorBrush(COLOR_WINDOW) as LRESULT
             }
             WM_CTLCOLORBTN => GetSysColorBrush(COLOR_3DFACE) as LRESULT,
+            // The list's rows (LVS_OWNERDRAWFIXED). The list asks for the height again when its
+            // font changes, which `load_resources` does on a DPI change.
+            WM_MEASUREITEM => {
+                let m = &mut *(lparam as *mut MEASUREITEMSTRUCT);
+                if m.CtlType == ODT_LISTVIEW {
+                    m.itemHeight = s.row_height() as u32;
+                }
+                1
+            }
+            WM_DRAWITEM => {
+                let d = &*(lparam as *const DRAWITEMSTRUCT);
+                if d.CtlType == ODT_LISTVIEW {
+                    s.draw_row(d);
+                }
+                1
+            }
             WM_COMMAND => {
                 match (wparam & 0xFFFF) as i32 {
                     IDOK | IDCANCEL if !s.running => {
@@ -910,6 +1009,7 @@ pub fn run(page: Page, log: Option<PathBuf>, work: Option<Work>) -> i32 {
         font: std::ptr::null_mut(),
         title_font: std::ptr::null_mut(),
         images: 0,
+        image_px: 20,
         icon: std::ptr::null_mut(),
     });
 
@@ -1094,7 +1194,7 @@ pub fn preview(which: &str) -> i32 {
                     (
                         "Removing the program",
                         Mark::Done,
-                        "done; the last file goes at the next restart",
+                        r"done; kept C:\Program Files\nts-time because it holds other files",
                     ),
                 ] {
                     sink.send(Event::Begin(label.into()));

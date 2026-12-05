@@ -1,4 +1,5 @@
-//! Path and permission checks for the installer: a port of `install-security.ps1`.
+//! Path and permission checks for the installer (first written as a port of 0.1.0's
+//! `install-security.ps1`).
 //!
 //! Everything the installer writes into is run by a SYSTEM task, so a directory or file that
 //! another account could already write to (or that redirects through a junction or symbolic
@@ -707,7 +708,7 @@ mod tests {
     }
 }
 
-/// Port of tests/install-security.Filesystem.Tests.ps1: the same checks against real NTFS
+/// From 0.1.0's install-security.Filesystem.Tests.ps1: the same checks against real NTFS
 /// objects in a throwaway directory under %TEMP%. No installation, service, task or clock
 /// changes. The part that needs a trusted owner runs only when elevated (as on CI).
 #[cfg(test)]

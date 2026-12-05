@@ -35,7 +35,7 @@ fn main() {
     let rc = format!(
         r#"#include <winver.h>
 
-// IDI_APP_LOGO from assets/installer-icons/resource_ids.h: the lowest icon ID, so it is the
+// IDI_APP_LOGO (assets/installer-icons/resource_ids.h): the lowest icon ID, so it is the
 // icon Explorer, the taskbar and Settings > Apps ("nts-time.exe,0") show.
 101 ICON "{icon}"
 1 24 "{manifest}"

@@ -1,0 +1,544 @@
+//! One server: NTS key exchange, then a few authenticated NTPv4 exchanges, keeping every
+//! sample and the lowest-delay one.
+
+use std::io::Cursor;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ntp_proto::{
+    Cipher, KeyExchangeClient, NtpAssociationMode, NtpLeapIndicator, NtpPacket, NtpTimestamp,
+    NtpVersion, PollInterval,
+};
+use serde::Serialize;
+use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::time::timeout;
+
+pub(crate) const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
+
+#[derive(Serialize, Clone)]
+pub(crate) struct Sample {
+    /// Local send time, nanoseconds since the Unix epoch.
+    pub(crate) t1_unix_ns: u128,
+    /// Server receive / transmit times and local receive time, seconds after t1.
+    pub(crate) t2_rel: f64,
+    pub(crate) t3_rel: f64,
+    pub(crate) t4_rel: f64,
+    pub(crate) offset: f64,
+    pub(crate) delay: f64,
+    pub(crate) stratum: u8,
+    pub(crate) root_delay: f64,
+    pub(crate) root_dispersion: f64,
+}
+
+impl Sample {
+    /// Half-width λ of the error interval around `offset`: half the round trip, the server's
+    /// root distance, and a 2 ms floor for local jitter.
+    pub(crate) fn radius(&self) -> f64 {
+        self.delay / 2.0 + self.root_delay / 2.0 + self.root_dispersion + 0.002
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ServerResult {
+    pub(crate) host: String,
+    pub(crate) group: String,
+    pub(crate) ke_ms: Option<f64>,
+    pub(crate) ntp_server: Option<String>,
+    pub(crate) samples: Vec<Sample>,
+    pub(crate) sample_errors: Vec<String>,
+    pub(crate) best: Option<Sample>,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) fn to_ntp(t: SystemTime) -> Result<(NtpTimestamp, u128), String> {
+    let d = t
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock before 1970")?;
+    let secs = (d.as_secs() + NTP_UNIX_OFFSET) as u32; // era wrap is handled by NtpTimestamp subtraction
+    Ok((
+        NtpTimestamp::from_seconds_nanos_since_ntp_era(secs, d.subsec_nanos()),
+        d.as_nanos(),
+    ))
+}
+
+pub(crate) async fn query_server(
+    ke: &KeyExchangeClient,
+    host: &str,
+    group: &str,
+    n: usize,
+) -> ServerResult {
+    let mut r = ServerResult {
+        host: host.into(),
+        group: group.into(),
+        ke_ms: None,
+        ntp_server: None,
+        samples: vec![],
+        sample_errors: vec![],
+        best: None,
+        error: None,
+    };
+    if let Err(e) = query_inner(ke, &mut r, n).await {
+        r.error = Some(e);
+    }
+    r.best = r
+        .samples
+        .iter()
+        .min_by(|a, b| a.delay.total_cmp(&b.delay))
+        .cloned();
+    r
+}
+
+pub(crate) async fn query_inner(
+    ke: &KeyExchangeClient,
+    r: &mut ServerResult,
+    n: usize,
+) -> Result<(), String> {
+    let ke_start = Instant::now();
+    let tcp = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((r.host.as_str(), 4460)),
+    )
+    .await
+    .map_err(|_| "NTS-KE connect timed out".to_string())?
+    .map_err(|e| format!("NTS-KE connect: {e}"))?;
+    let res = timeout(
+        Duration::from_secs(10),
+        ke.exchange_keys(tcp, r.host.clone(), std::iter::empty()),
+    )
+    .await
+    .map_err(|_| "NTS-KE timed out".to_string())?
+    .map_err(|e| format!("NTS-KE: {e}"))?;
+    r.ke_ms = Some(ke_start.elapsed().as_secs_f64() * 1e3);
+
+    let mut nts = res.nts;
+    // Each request consumes its own cookie; cookies are never reused.
+    let cookies: Vec<Vec<u8>> = (0..n).filter_map(|_| nts.get_cookie()).collect();
+    let (c2s, s2c) = (*nts).get_keys();
+    let c2s: Option<&dyn Cipher> = Some(c2s.as_ref());
+    let s2c: Option<&dyn Cipher> = Some(s2c.as_ref());
+
+    let addr = timeout(
+        Duration::from_secs(5),
+        lookup_host((res.remote.as_str(), res.port)),
+    )
+    .await
+    .map_err(|_| format!("resolve {}: timed out", res.remote))?
+    .map_err(|e| format!("resolve {}: {e}", res.remote))?
+    .next()
+    .ok_or_else(|| format!("resolve {}: no address", res.remote))?;
+    r.ntp_server = Some(format!("{}:{} ({addr})", res.remote, res.port));
+    let bind = if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = UdpSocket::bind(bind)
+        .await
+        .map_err(|e| format!("bind: {e}"))?;
+    sock.connect(addr)
+        .await
+        .map_err(|e| format!("connect udp: {e}"))?;
+
+    for (i, cookie) in cookies.iter().enumerate() {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        match one_sample(&sock, cookie, &c2s, &s2c, Duration::from_secs(3)).await {
+            Ok(s) => r.samples.push(s),
+            Err(e) => r.sample_errors.push(e),
+        }
+    }
+    if r.samples.is_empty() {
+        return Err("no valid authenticated responses".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn one_sample(
+    sock: &UdpSocket,
+    cookie: &[u8],
+    c2s: &Option<&dyn Cipher>,
+    s2c: &Option<&dyn Cipher>,
+    response_timeout: Duration,
+) -> Result<Sample, String> {
+    // Ask for one replacement cookie; we do not keep them between runs anyway.
+    let (packet, id) = NtpPacket::nts_poll_message(cookie, 1, PollInterval::from_byte(6));
+    let mut buf = [0u8; 1024];
+    let mut cur = Cursor::new(&mut buf[..]);
+    packet
+        .serialize(&mut cur, c2s, None)
+        .map_err(|e| format!("serialize: {e}"))?;
+    let len = cur.position() as usize;
+
+    // Bound draining: a peer continuously sending datagrams must not prevent the request.
+    // Request identifiers below reject any stale packets left in the queue.
+    let mut rbuf = [0u8; 2048];
+    for _ in 0..32 {
+        if sock.try_recv(&mut rbuf).is_err() {
+            break;
+        }
+    }
+
+    let t1 = SystemTime::now();
+    let deadline = Instant::now() + response_timeout;
+    timeout(response_timeout, sock.send(&buf[..len]))
+        .await
+        .map_err(|_| "send timed out".to_string())?
+        .map_err(|e| format!("send: {e}"))?;
+    let mut last_rejection = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // timeout() alone is insufficient when recv() is continuously ready.
+        if left.is_zero() {
+            return Err(format!(
+                "no valid response before deadline; last rejection: {last_rejection:?}"
+            ));
+        }
+        let received = timeout(left, sock.recv(&mut rbuf)).await.map_err(|_| {
+            format!("no valid response before deadline; last rejection: {last_rejection:?}")
+        })?;
+        let n = match received {
+            Ok(n) => n,
+            Err(e) => match datagram_error(&e) {
+                Some(what) => {
+                    last_rejection = Some(what.into());
+                    continue;
+                }
+                None => return Err(format!("recv: {e}")),
+            },
+        };
+        let t4 = SystemTime::now();
+
+        // Fails if the NTS authenticator does not decrypt with our server-to-client key.
+        let resp = match NtpPacket::deserialize(&rbuf[..n], s2c) {
+            Ok((p, _)) => p,
+            Err(e) => {
+                last_rejection = Some(format!("rejected packet: {e}"));
+                continue;
+            }
+        };
+        // Requires our unique identifier inside the authenticated part and our origin timestamp.
+        if !resp.valid_server_response(id, true) {
+            // not a reply to this request; keep waiting until the deadline
+            last_rejection = Some("response does not match this request".into());
+            continue;
+        }
+        // An NTS NAK is the one reply ntp-proto accepts without an authenticator, and the
+        // identifier and origin timestamp it echoes travel in clear in our request. Anyone who
+        // can see the request can forge one, so it must not end the wait (RFC 8915, 5.7).
+        if resp.is_kiss_ntsn() {
+            last_rejection = Some("unauthenticated NTS NAK".into());
+            continue;
+        }
+        // Every other kiss code only gets this far with a valid authenticator.
+        if resp.is_kiss() {
+            return Err(format!("kiss-o'-death {:?}", resp.reference_id()));
+        }
+        if resp.version() != NtpVersion::V4 || resp.mode() != NtpAssociationMode::Server {
+            return Err("unexpected version or mode".into());
+        }
+        if matches!(
+            resp.leap(),
+            NtpLeapIndicator::Unknown | NtpLeapIndicator::Unsynchronized
+        ) {
+            return Err("server reports itself unsynchronised".into());
+        }
+        let stratum = resp.stratum();
+        if !(1..=15).contains(&stratum) {
+            return Err(format!("bad stratum {stratum}"));
+        }
+        let (t1n, t1_unix_ns) = to_ntp(t1)?;
+        let (t4n, _) = to_ntp(t4)?;
+        let t2 = resp.receive_timestamp();
+        let t3 = resp.transmit_timestamp();
+        let t2_rel = (t2 - t1n).to_seconds();
+        let t3_rel = (t3 - t1n).to_seconds();
+        let t4_rel = (t4n - t1n).to_seconds();
+        let offset = (t2_rel + (t3_rel - t4_rel)) / 2.0;
+        let delay = t4_rel - (t3_rel - t2_rel);
+        let root_delay = resp.root_delay().to_seconds();
+        let root_dispersion = resp.root_dispersion().to_seconds();
+        if !(0.0..=2.0).contains(&delay) || t3_rel < t2_rel {
+            return Err(format!("implausible timestamps (delay {delay:.6} s)"));
+        }
+        // ntp-proto 1.9.0 parses both root fields as unsigned, so a negative value cannot
+        // arrive off the wire today; the selector must still never see one.
+        if root_delay < 0.0 || root_dispersion < 0.0 {
+            return Err("negative root delay or dispersion".into());
+        }
+        if root_delay / 2.0 + root_dispersion > 1.0 {
+            return Err("server root distance above 1 s".into());
+        }
+        if !offset.is_finite() {
+            return Err("non-finite offset".into());
+        }
+        return Ok(Sample {
+            t1_unix_ns,
+            t2_rel,
+            t3_rel,
+            t4_rel,
+            offset,
+            delay,
+            stratum,
+            root_delay,
+            root_dispersion,
+        });
+    }
+}
+
+/// Receive errors that describe a single datagram or ICMP message, not a broken socket.
+/// Windows reports these on connected UDP sockets, and an attacker who cannot see the
+/// request can still provoke the ICMP ones, so none of them may end the wait for a reply.
+pub(crate) fn datagram_error(e: &std::io::Error) -> Option<&'static str> {
+    match e.raw_os_error() {
+        Some(10040) => Some("oversized datagram"), // WSAEMSGSIZE, instead of truncating
+        Some(10052) => Some("ICMP time exceeded"), // WSAENETRESET
+        Some(10054) => Some("ICMP port unreachable"), // WSAECONNRESET
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn malformed_datagram_does_not_discard_later_authenticated_reply() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let reply = async {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let (mut packet, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+            packet.set_mode(NtpAssociationMode::Server);
+            packet.set_stratum(1);
+            packet.set_leap(NtpLeapIndicator::NoWarning);
+            packet.set_origin_timestamp(packet.transmit_timestamp());
+            let now = to_ntp(SystemTime::now()).unwrap().0;
+            packet.set_receive_timestamp(now);
+            packet.set_transmit_timestamp(now);
+            let mut response_buf = [0u8; 2048];
+            let mut response = Cursor::new(&mut response_buf[..]);
+            packet.serialize(&mut response, &s2c, None).unwrap();
+            let len = response.position() as usize;
+            server.send_to(b"not an NTP packet", peer).await.unwrap();
+            server.send_to(&[0; 4096], peer).await.unwrap();
+            let mut tampered = response_buf[..len].to_vec();
+            // Header modification invalidates the NTS tag; the matching identifier alone is insufficient.
+            tampered[1] = 2;
+            server.send_to(&tampered, peer).await.unwrap();
+            // Even a valid authenticator must echo this request's origin timestamp.
+            packet.set_origin_timestamp(NtpTimestamp::from_seconds_nanos_since_ntp_era(0, 0));
+            packet.set_stratum(3);
+            let mut wrong_origin_buf = [0u8; 2048];
+            let mut wrong_origin = Cursor::new(&mut wrong_origin_buf[..]);
+            packet.serialize(&mut wrong_origin, &s2c, None).unwrap();
+            let wrong_len = wrong_origin.position() as usize;
+            server
+                .send_to(&wrong_origin_buf[..wrong_len], peer)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            server.send_to(&response_buf[..len], peer).await.unwrap();
+        };
+        let (sample, ()) = tokio::join!(
+            one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_secs(3)),
+            reply
+        );
+        assert_eq!(sample.unwrap().stratum, 1);
+    }
+
+    /// Builds the authenticated reply a well-behaved server would send to `request`.
+    fn genuine_reply(
+        request: &[u8],
+        c2s: &Option<&dyn Cipher>,
+        s2c: &Option<&dyn Cipher>,
+    ) -> Vec<u8> {
+        let (mut packet, _) = NtpPacket::deserialize(request, c2s).unwrap();
+        packet.set_mode(NtpAssociationMode::Server);
+        packet.set_stratum(1);
+        packet.set_leap(NtpLeapIndicator::NoWarning);
+        packet.set_origin_timestamp(packet.transmit_timestamp());
+        let now = to_ntp(SystemTime::now()).unwrap().0;
+        packet.set_receive_timestamp(now);
+        packet.set_transmit_timestamp(now);
+        let mut buf = [0u8; 2048];
+        let mut cur = Cursor::new(&mut buf[..]);
+        packet.serialize(&mut cur, s2c, None).unwrap();
+        let len = cur.position() as usize;
+        buf[..len].to_vec()
+    }
+
+    #[tokio::test]
+    async fn forged_nts_nak_does_not_discard_later_authenticated_reply() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let reply = async {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            // An NTS NAK carries no authenticator: anyone who saw the request (its unique
+            // identifier and origin timestamp travel in clear) can forge one.
+            let (request, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+            let nak = NtpPacket::nts_nak_response(request);
+            let unkeyed: Option<&dyn Cipher> = None;
+            let mut nak_buf = [0u8; 2048];
+            let mut cur = Cursor::new(&mut nak_buf[..]);
+            nak.serialize(&mut cur, &unkeyed, None).unwrap();
+            let nak_len = cur.position() as usize;
+            server.send_to(&nak_buf[..nak_len], peer).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let genuine = genuine_reply(&buf[..n], &c2s, &s2c);
+            server.send_to(&genuine, peer).await.unwrap();
+        };
+        let (sample, ()) = tokio::join!(
+            one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_secs(3)),
+            reply
+        );
+        assert_eq!(sample.unwrap().stratum, 1);
+    }
+
+    #[tokio::test]
+    async fn forged_nts_nak_alone_is_reported_when_no_reply_follows() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let reply = async {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let (request, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+            let nak = NtpPacket::nts_nak_response(request);
+            let unkeyed: Option<&dyn Cipher> = None;
+            let mut nak_buf = [0u8; 2048];
+            let mut cur = Cursor::new(&mut nak_buf[..]);
+            nak.serialize(&mut cur, &unkeyed, None).unwrap();
+            let nak_len = cur.position() as usize;
+            server.send_to(&nak_buf[..nak_len], peer).await.unwrap();
+        };
+        let (sample, ()) = tokio::join!(
+            one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(200)),
+            reply
+        );
+        let error = sample.err().unwrap();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(error.contains("NTS NAK"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn only_an_authenticated_kiss_ends_the_wait() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        // Serializes a stratum-0 reply carrying kiss code DENY, with or without the NTS keys.
+        let deny = |request: &[u8], authenticated: bool| {
+            let (request, _) = NtpPacket::deserialize(request, &c2s).unwrap();
+            let unkeyed: Option<&dyn Cipher> = None;
+            let (mut packet, cipher) = if authenticated {
+                let mut packet = request;
+                packet.set_mode(NtpAssociationMode::Server);
+                packet.set_stratum(0);
+                packet.set_origin_timestamp(packet.transmit_timestamp());
+                (packet, &s2c)
+            } else {
+                (NtpPacket::nts_nak_response(request), &unkeyed)
+            };
+            packet.set_reference_id(ntp_proto::ReferenceId::KISS_DENY);
+            let mut buf = [0u8; 2048];
+            let mut cur = Cursor::new(&mut buf[..]);
+            packet.serialize(&mut cur, cipher, None).unwrap();
+            let len = cur.position() as usize;
+            buf[..len].to_vec()
+        };
+        for authenticated in [false, true] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.connect(server.local_addr().unwrap()).await.unwrap();
+            let reply = async {
+                let mut buf = [0u8; 2048];
+                let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+                let kiss = deny(&buf[..n], authenticated);
+                server.send_to(&kiss, peer).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let genuine = genuine_reply(&buf[..n], &c2s, &s2c);
+                server.send_to(&genuine, peer).await.unwrap();
+            };
+            let (sample, ()) = tokio::join!(
+                one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_secs(3)),
+                reply
+            );
+            if authenticated {
+                let error = sample.err().unwrap();
+                assert!(error.contains("kiss-o'-death"), "{error}");
+            } else {
+                assert_eq!(sample.unwrap().stratum, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn icmp_port_unreachable_does_not_end_the_wait_early() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        // A port nothing listens on: Windows turns the ICMP port-unreachable into
+        // WSAECONNRESET on the next receive of a connected UDP socket.
+        let closed = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(closed).await.unwrap();
+        let error = one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(300))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("deadline"), "{error}");
+    }
+
+    #[test]
+    fn ntp_conversion_handles_era_wrap_and_rejects_pre_epoch_time() {
+        assert!(to_ntp(UNIX_EPOCH - Duration::from_secs(1)).is_err());
+        let wrap = UNIX_EPOCH + Duration::from_secs((1u64 << 32) - NTP_UNIX_OFFSET);
+        let (before, _) = to_ntp(wrap - Duration::from_secs(1)).unwrap();
+        let (after, _) = to_ntp(wrap + Duration::from_secs(1)).unwrap();
+        // ntp-proto's fixed-point conversion is accurate to one NTP fractional unit.
+        assert!(((after - before).to_seconds() - 2.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn invalid_traffic_cannot_extend_the_response_deadline() {
+        let keys = ntp_proto::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(server.local_addr().unwrap()).await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let flood = async {
+            loop {
+                server.send_to(b"bad packet", peer).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        };
+        let sample = one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(20));
+        let result = timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                result = sample => result,
+                () = flood => unreachable!(),
+            }
+        })
+        .await
+        .expect("invalid traffic kept the request alive");
+        assert!(result.err().unwrap().contains("deadline"));
+    }
+}

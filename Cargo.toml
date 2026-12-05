@@ -1,6 +1,6 @@
 [package]
 name = "nts-time"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Sets the Windows clock from several NTS-authenticated (RFC 8915) time servers"
 license = "MIT OR Apache-2.0"
@@ -51,6 +51,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Ole",
     "Win32_System_Variant",
 ] }
+miniz_oxide = "0.8"
 
 [build-dependencies]
 # Icon, version information and manifest compiled into the .exe (needs rc.exe from the Windows SDK).

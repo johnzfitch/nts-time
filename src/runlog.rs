@@ -1,0 +1,627 @@
+//! The run log (`--log`): one JSON line per run, appended.
+//!
+//! The log is closed off once a month (UTC), and early once it passes `ROTATE_BYTES`: it is
+//! renamed to `<stem>-YYYY-MM.jsonl` (the month of its first run) and compressed into
+//! `<stem>-YYYY-MM.zip` beside it, a plain zip that Explorer opens. Once the archives
+//! together pass `KEEP_BYTES`, the oldest go. At about 1 MB of log a day, a month is about
+//! 5 MB zipped and 1 GB keeps well over a decade.
+//!
+//! Every step is a rename or the creation of a new file, and each is finished by the next
+//! run if this one stops part-way: a closed-off `.jsonl` without its `.zip` is compressed
+//! again, and an unfinished `.zip.partial` is thrown away. Rotation never costs a run its
+//! line, and one step failing does not stop the others: what went wrong is returned, and
+//! the caller records it in that run's line (the scheduled task has nowhere else to say it).
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows_sys::Win32::Foundation::FALSE;
+use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+use crate::output::{open_input, open_output};
+
+/// The live log is closed off early once it is this large.
+pub(crate) const ROTATE_BYTES: u64 = 100 * 1024 * 1024;
+/// The archives together are kept under this.
+pub(crate) const KEEP_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Before a run's line is appended to the log at `path`: closes off an earlier month (or a
+/// log past `ROTATE_BYTES`) and tidies the archives. `now` is the run's start time. Returns
+/// what went wrong, if anything; the line can be appended either way.
+pub(crate) fn prepare(path: &Path, now: SystemTime) -> Option<String> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let problems = rotate(path, now, ROTATE_BYTES, KEEP_BYTES);
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// Appends one run's line.
+pub(crate) fn append(path: &Path, line: &str) -> Result<(), String> {
+    open_output(path, false)
+        .and_then(|mut f| writeln!(f, "{line}"))
+        .map_err(|e| format!("cannot write log {}: {e}", path.display()))
+}
+
+/// Closes off the live log if it belongs to an earlier month or has grown past
+/// `rotate_bytes`, compresses every closed-off log, and drops the oldest archives past
+/// `keep_bytes`. Each step is tried whatever happened to the others; returns the problems.
+fn rotate(path: &Path, now: SystemTime, rotate_bytes: u64, keep_bytes: u64) -> Vec<String> {
+    let (dir, stem) = match parts(path) {
+        Ok(p) => p,
+        Err(e) => return vec![e],
+    };
+    // What an earlier run left unfinished.
+    let mut problems = compress_closed(&dir, &stem);
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        let (year, month) = month_of(first_run(path).unwrap_or(now));
+        let (this_year, this_month) = month_of(now);
+        if (year, month) != (this_year, this_month) || meta.len() >= rotate_bytes {
+            let closed = free_name(&dir, &stem, year, month);
+            match move_new(path, &closed) {
+                // Problems with older files are already listed.
+                Ok(()) => {
+                    for p in compress_closed(&dir, &stem) {
+                        if !problems.contains(&p) {
+                            problems.push(p);
+                        }
+                    }
+                }
+                Err(e) => problems.push(e),
+            }
+        }
+    }
+    if let Err(e) = prune(&dir, &stem, keep_bytes) {
+        problems.push(e);
+    }
+    problems
+}
+
+/// The log's directory and file stem ("runs" for runs.jsonl).
+fn parts(path: &Path) -> Result<(PathBuf, String), String> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{}: no usable file name", path.display()))?
+        .to_string();
+    Ok((dir, stem))
+}
+
+/// When the log's first run started, from its first complete line. Not the file's creation
+/// time: NTFS gives a file created right after another of the same name was renamed away
+/// that one's creation time ("tunnelling"), which is exactly what rotation does.
+fn first_run(path: &Path) -> Option<SystemTime> {
+    let mut head = vec![];
+    open_input(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    let end = head.iter().position(|&b| b == b'\n')?;
+    let v: serde_json::Value = serde_json::from_slice(&head[..end]).ok()?;
+    let secs = v["started_unix"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs_f64(secs))
+}
+
+fn month_of(t: SystemTime) -> (i64, u32) {
+    let (year, month, ..) = civil(t);
+    (year, month)
+}
+
+/// `<stem>-YYYY-MM`, or `<stem>-YYYY-MM-N` when that month was already closed off (the log
+/// passed `ROTATE_BYTES`), with neither a `.jsonl` nor a `.zip` of that name yet.
+fn free_name(dir: &Path, stem: &str, year: i64, month: u32) -> PathBuf {
+    (1..)
+        .map(|n| match n {
+            1 => format!("{stem}-{year:04}-{month:02}"),
+            n => format!("{stem}-{year:04}-{month:02}-{n}"),
+        })
+        .map(|name| dir.join(name))
+        .find(|base| {
+            !base.with_extension("jsonl").exists()
+                && !base.with_extension("zip").exists()
+                && !with_suffix(&base.with_extension("zip"), ".partial").exists()
+        })
+        .expect("an unused name")
+        .with_extension("jsonl")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Renames `from` to `to`, which must not exist (no replacing).
+fn move_new(from: &Path, to: &Path) -> Result<(), String> {
+    let (f, t) = (
+        crate::install::acl::wide(from),
+        crate::install::acl::wide(to),
+    );
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) } == FALSE {
+        return Err(format!(
+            "cannot rename {} to {}: {}",
+            from.display(),
+            to.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// The closed-off logs and archives beside the live log, oldest first: (sort key, path).
+fn siblings(dir: &Path, stem: &str, extension: &str) -> Vec<((i64, u32, u32), PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut found: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let key = archive_key(&name, stem, extension)?;
+            Some((key, e.path()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// (year, month, n) from "<stem>-YYYY-MM[-N].<extension>"; None for any other name.
+fn archive_key(name: &str, stem: &str, extension: &str) -> Option<(i64, u32, u32)> {
+    let rest = name.strip_prefix(stem)?.strip_prefix('-')?;
+    let rest = rest.strip_suffix(extension)?.strip_suffix('.')?;
+    let mut fields = rest.split('-');
+    let year = fields.next().filter(|y| y.len() == 4)?.parse().ok()?;
+    let month = fields
+        .next()
+        .filter(|m| m.len() == 2)?
+        .parse()
+        .ok()
+        .filter(|m| (1..=12).contains(m))?;
+    let n = match fields.next() {
+        None => 1,
+        Some(n) => n.parse().ok().filter(|&n| n >= 2)?,
+    };
+    fields.next().is_none().then_some((year, month, n))
+}
+
+/// Compresses every closed-off `.jsonl` into its `.zip` and then deletes it. One that
+/// cannot be is left for the next run, and the others are still done.
+fn compress_closed(dir: &Path, stem: &str) -> Vec<String> {
+    siblings(dir, stem, "jsonl")
+        .into_iter()
+        .filter_map(|(_, jsonl)| compress_one(&jsonl).err())
+        .collect()
+}
+
+fn compress_one(jsonl: &Path) -> Result<(), String> {
+    {
+        let jsonl = jsonl.to_path_buf();
+        let zip = jsonl.with_extension("zip");
+        let partial = with_suffix(&zip, ".partial");
+        // A .zip is only ever there complete (it is renamed into place after being
+        // flushed), so a .jsonl beside one was left by a run that stopped just before
+        // deleting it.
+        if !zip.exists() {
+            if partial.exists() {
+                std::fs::remove_file(&partial)
+                    .map_err(|e| format!("{}: {e}", partial.display()))?;
+            }
+            let mut data = vec![];
+            open_input(&jsonl)
+                .and_then(|mut f| f.read_to_end(&mut data))
+                .map_err(|e| format!("{}: {e}", jsonl.display()))?;
+            let name = jsonl
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("runs.jsonl");
+            let modified = std::fs::metadata(&jsonl)
+                .and_then(|m| m.modified())
+                .unwrap_or_else(|_| SystemTime::now());
+            let bytes = zip_one(name, &data, modified)?;
+            {
+                let mut f = open_output(&partial, true)
+                    .map_err(|e| format!("{}: {e}", partial.display()))?;
+                f.write_all(&bytes)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| format!("{}: {e}", partial.display()))?;
+            }
+            move_new(&partial, &zip)?;
+        }
+        std::fs::remove_file(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
+    }
+    Ok(())
+}
+
+/// Deletes the oldest archives while together they are over `keep_bytes`; the newest one
+/// always stays.
+fn prune(dir: &Path, stem: &str, keep_bytes: u64) -> Result<(), String> {
+    let archives = siblings(dir, stem, "zip");
+    let sizes: Vec<u64> = archives
+        .iter()
+        .map(|(_, p)| std::fs::metadata(p).map_or(0, |m| m.len()))
+        .collect();
+    let mut total: u64 = sizes.iter().sum();
+    for ((_, path), size) in archives
+        .iter()
+        .zip(&sizes)
+        .take(archives.len().saturating_sub(1))
+    {
+        if total <= keep_bytes {
+            break;
+        }
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        total -= size;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- zip
+
+/// A zip archive holding one Deflate-compressed file (PKWARE APPNOTE 6.3, no ZIP64: the
+/// live log is closed off long before 4 GiB).
+fn zip_one(name: &str, data: &[u8], modified: SystemTime) -> Result<Vec<u8>, String> {
+    let too_big = || format!("{name} is too large for a zip without ZIP64");
+    let size = u32::try_from(data.len()).map_err(|_| too_big())?;
+    let compressed = miniz_oxide::deflate::compress_to_vec(data, 6);
+    let packed = u32::try_from(compressed.len()).map_err(|_| too_big())?;
+    let crc = crc32(data);
+    let (time, date) = dos_time(modified);
+    let name_len = u16::try_from(name.len()).map_err(|_| too_big())?;
+    // Bit 11: the name is UTF-8.
+    let (version, flags, method): (u16, u16, u16) = (20, 0x0800, 8);
+
+    let mut out = Vec::with_capacity(compressed.len() + 2 * name.len() + 100);
+    let put16 = |o: &mut Vec<u8>, v: u16| o.extend_from_slice(&v.to_le_bytes());
+    let put32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+
+    // Local file header, then the data.
+    put32(&mut out, 0x0403_4b50);
+    for v in [version, flags, method, time, date] {
+        put16(&mut out, v);
+    }
+    for v in [crc, packed, size] {
+        put32(&mut out, v);
+    }
+    put16(&mut out, name_len);
+    put16(&mut out, 0);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&compressed);
+
+    // Central directory: the one entry.
+    let central = u32::try_from(out.len()).map_err(|_| too_big())?;
+    put32(&mut out, 0x0201_4b50);
+    for v in [version, version, flags, method, time, date] {
+        put16(&mut out, v);
+    }
+    for v in [crc, packed, size] {
+        put32(&mut out, v);
+    }
+    for v in [name_len, 0, 0, 0, 0] {
+        put16(&mut out, v); // name, extra, comment lengths; disk; internal attributes
+    }
+    put32(&mut out, 0); // external attributes
+    put32(&mut out, 0); // offset of the local header
+    out.extend_from_slice(name.as_bytes());
+    let central_len = u32::try_from(out.len()).map_err(|_| too_big())? - central;
+
+    // End of central directory.
+    put32(&mut out, 0x0605_4b50);
+    for v in [0, 0, 1, 1] {
+        put16(&mut out, v);
+    }
+    put32(&mut out, central_len);
+    put32(&mut out, central);
+    put16(&mut out, 0);
+    Ok(out)
+}
+
+/// MS-DOS time and date (local time is what zip tools assume; UTC is used here, which they
+/// show as is), clamped to the range the format holds (1980 to 2107).
+fn dos_time(t: SystemTime) -> (u16, u16) {
+    let (year, month, day, hour, minute, second, _) = civil(t);
+    if year < 1980 {
+        return (0, (1 << 5) | 1);
+    }
+    let year = (year - 1980).min(127) as u16;
+    let time = ((hour as u16) << 11) | ((minute as u16) << 5) | (second as u16 / 2);
+    let date = (year << 9) | ((month as u16) << 5) | day as u16;
+    (time, date)
+}
+
+/// CRC-32 (IEEE 802.3, reflected, as zip uses).
+fn crc32(data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    !data.iter().fold(!0u32, |c, &b| {
+        TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8)
+    })
+}
+
+/// (year, month, day, hour, minute, second, nanoseconds) in UTC.
+pub(crate) fn civil(t: SystemTime) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        year,
+        month,
+        day,
+        (rem / 3600) as u32,
+        (rem % 3600 / 60) as u32,
+        (rem % 60) as u32,
+        d.subsec_nanos(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-11-30T12:00:00Z and a day later, in the next month.
+    const NOV_30: u64 = 1_796_040_000;
+    const DEC_1: u64 = NOV_30 + 86_400;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn record(secs: u64) -> String {
+        format!(r#"{{"version":"test","started_unix":{secs}.5,"action":"dry run"}}"#)
+    }
+
+    /// What `run_once` does with a run's line.
+    fn log_run(log: &Path, line: &str, now: SystemTime) -> Option<String> {
+        let problem = prepare(log, now);
+        append(log, line).unwrap();
+        problem
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nts-time-runlog-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// What Windows' own tar.exe (libarchive) extracts from a zip.
+    fn extracted(zip: &Path) -> Vec<u8> {
+        let tar = crate::install::os::system_dir().join("tar.exe");
+        let out = std::process::Command::new(tar)
+            .arg("-xOf")
+            .arg(zip)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tar: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    #[test]
+    fn checksums_and_dates_follow_the_zip_format() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+        // 2026-11-30 12:00:00
+        assert_eq!(dos_time(at(NOV_30)), (12 << 11, (46 << 9) | (11 << 5) | 30));
+        assert_eq!(month_of(at(NOV_30)), (2026, 11));
+        assert_eq!(month_of(at(DEC_1)), (2026, 12));
+    }
+
+    #[test]
+    fn archive_names_are_recognised_exactly() {
+        assert_eq!(
+            archive_key("runs-2026-11.zip", "runs", "zip"),
+            Some((2026, 11, 1))
+        );
+        assert_eq!(
+            archive_key("runs-2026-11-3.zip", "runs", "zip"),
+            Some((2026, 11, 3))
+        );
+        assert_eq!(
+            archive_key("runs-2026-11.jsonl", "runs", "jsonl"),
+            Some((2026, 11, 1))
+        );
+        for other in [
+            "runs.jsonl",
+            "runs-2026-13.zip",
+            "runs-2026-1.zip",
+            "runs-2026-11-1.zip",
+            "runs-2026-11-x.zip",
+            "runs-2026-11.zip.partial",
+            "other-2026-11.zip",
+            "runs-2026-11-2-2.zip",
+        ] {
+            assert_eq!(archive_key(other, "runs", "zip"), None, "{other}");
+        }
+        // Archive order is by month, then by part.
+        let mut keys = vec![(2026, 11, 2), (2026, 12, 1), (2026, 11, 1), (2025, 12, 1)];
+        keys.sort();
+        assert_eq!(
+            keys,
+            [(2025, 12, 1), (2026, 11, 1), (2026, 11, 2), (2026, 12, 1)]
+        );
+    }
+
+    #[test]
+    fn a_new_month_closes_off_and_zips_the_last_one() {
+        let dir = scratch("month");
+        let log = dir.join("runs.jsonl");
+        let november = format!("{}\n{}\n", record(NOV_30 - 86_400), record(NOV_30));
+        std::fs::write(&log, &november).unwrap();
+
+        // Same month: nothing happens.
+        assert_eq!(log_run(&log, &record(NOV_30 + 600), at(NOV_30 + 600)), None);
+        assert_eq!(names(&dir), ["runs.jsonl"]);
+
+        // The first run in December starts a new file.
+        assert_eq!(log_run(&log, &record(DEC_1), at(DEC_1)), None);
+        assert_eq!(names(&dir), ["runs-2026-11.zip", "runs.jsonl"]);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), record(DEC_1) + "\n");
+        let archived = extracted(&dir.join("runs-2026-11.zip"));
+        assert_eq!(
+            String::from_utf8(archived).unwrap(),
+            november + &record(NOV_30 + 600) + "\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_log_is_closed_off_early_under_a_new_name() {
+        let dir = scratch("size");
+        let log = dir.join("runs.jsonl");
+        let body = format!("{}\n", record(NOV_30)).repeat(50);
+        std::fs::write(&log, &body).unwrap();
+        assert!(rotate(&log, at(NOV_30), 1_000, KEEP_BYTES).is_empty());
+        std::fs::write(&log, &body).unwrap();
+        assert!(rotate(&log, at(NOV_30), 1_000, KEEP_BYTES).is_empty());
+        assert_eq!(names(&dir), ["runs-2026-11-2.zip", "runs-2026-11.zip"]);
+        assert_eq!(extracted(&dir.join("runs-2026-11-2.zip")), body.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_rotation_is_finished_by_the_next_run() {
+        let dir = scratch("resume");
+        let log = dir.join("runs.jsonl");
+        // Renamed but not compressed, a compressed copy whose original was not deleted, and
+        // an unfinished archive.
+        std::fs::write(
+            dir.join("runs-2026-09.jsonl"),
+            record(NOV_30 - 80 * 86_400) + "\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("runs-2026-10.jsonl"), "ignored\n").unwrap();
+        std::fs::write(
+            dir.join("runs-2026-10.zip"),
+            zip_one("runs-2026-10.jsonl", b"kept\n", at(NOV_30)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("runs-2026-09.zip.partial"), b"half").unwrap();
+        assert_eq!(log_run(&log, &record(NOV_30), at(NOV_30)), None);
+        assert_eq!(
+            names(&dir),
+            ["runs-2026-09.zip", "runs-2026-10.zip", "runs.jsonl"]
+        );
+        assert_eq!(
+            extracted(&dir.join("runs-2026-09.zip")),
+            (record(NOV_30 - 80 * 86_400) + "\n").as_bytes()
+        );
+        assert_eq!(extracted(&dir.join("runs-2026-10.zip")), b"kept\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_oldest_archives_go_once_the_total_passes_the_limit() {
+        let dir = scratch("prune");
+        for name in [
+            "runs-2026-08.zip",
+            "runs-2026-09.zip",
+            "runs-2026-09-2.zip",
+            "runs-2026-10.zip",
+            "other.zip",
+        ] {
+            std::fs::write(dir.join(name), [0u8; 400]).unwrap();
+        }
+        prune(&dir, "runs", 900).unwrap();
+        assert_eq!(
+            names(&dir),
+            ["other.zip", "runs-2026-09-2.zip", "runs-2026-10.zip"]
+        );
+        // The newest stays even when it alone is over the limit.
+        prune(&dir, "runs", 10).unwrap();
+        assert_eq!(names(&dir), ["other.zip", "runs-2026-10.zip"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_compressed_does_not_hold_up_the_month() {
+        let dir = scratch("stuck");
+        let log = dir.join("runs.jsonl");
+        // September's leftover cannot be compressed: a directory is where its unfinished
+        // archive would be, and cannot be removed as a file.
+        std::fs::write(dir.join("runs-2026-09.jsonl"), "x\n").unwrap();
+        std::fs::create_dir(dir.join("runs-2026-09.zip.partial")).unwrap();
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
+        let problem = log_run(&log, &record(DEC_1), at(DEC_1)).unwrap();
+        assert!(problem.contains("runs-2026-09.zip.partial"), "{problem}");
+        // Reported once, and November was still closed off and zipped.
+        assert_eq!(problem.matches("runs-2026-09").count(), 1, "{problem}");
+        assert_eq!(
+            names(&dir),
+            [
+                "runs-2026-09.jsonl",
+                "runs-2026-09.zip.partial",
+                "runs-2026-11.zip",
+                "runs.jsonl"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_whose_first_line_is_unreadable_still_gets_logged_to() {
+        let dir = scratch("garbage");
+        let log = dir.join("runs.jsonl");
+        std::fs::write(&log, "not json\n").unwrap();
+        assert_eq!(log_run(&log, &record(DEC_1), at(DEC_1)), None);
+        // Taken as this month's: kept, and the line appended.
+        assert_eq!(names(&dir), ["runs.jsonl"]);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("not json\n{}\n", record(DEC_1))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

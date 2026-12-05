@@ -4,6 +4,7 @@ The Windows release binary statically links these crates (from `cargo tree -e no
 
 | Crate | Version | License |
 |:--|:--|:--|
+| [`adler2`](https://crates.io/crates/adler2) | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | [`aead`](https://crates.io/crates/aead) | 0.5.2 | MIT OR Apache-2.0 |
 | [`aes`](https://crates.io/crates/aes) | 0.8.4 | MIT OR Apache-2.0 |
 | [`aes-siv`](https://crates.io/crates/aes-siv) | 0.7.0 | Apache-2.0 OR MIT |
@@ -26,6 +27,7 @@ The Windows release binary statically links these crates (from `cargo tree -e no
 | [`log`](https://crates.io/crates/log) | 0.4.35 | MIT OR Apache-2.0 |
 | [`md-5`](https://crates.io/crates/md-5) | 0.10.6 | MIT OR Apache-2.0 |
 | [`memchr`](https://crates.io/crates/memchr) | 2.8.3 | Unlicense OR MIT |
+| [`miniz_oxide`](https://crates.io/crates/miniz_oxide) | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | [`mio`](https://crates.io/crates/mio) | 1.2.4 | MIT |
 | [`ntp-proto`](https://crates.io/crates/ntp-proto) | 1.9.0 | Apache-2.0 OR MIT |
 | [`once_cell`](https://crates.io/crates/once_cell) | 1.21.4 | MIT OR Apache-2.0 |
