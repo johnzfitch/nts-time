@@ -218,7 +218,9 @@ icacls $runs /setowner '*S-1-5-32-544' | Out-Null
 $archive = Join-Path $dataDir ("runs-{0:yyyy-MM}.zip" -f $lastMonth.UtcDateTime)
 
 # 1. Install from the build directory, as a user would from Downloads.
-$output = & $Exe install --interval 30 | Out-String
+# Six of the default servers, so an update has a server list of its own to keep.
+$customServers = 'time.cloudflare.com=cloudflare,nts.netnod.se=netnod,ptbtime1.ptb.de=ptb,nts.time.nl=sidn,nts.meta.com=meta,time1.mbix.ca=mbix'
+$output = & $Exe install --interval 30 --servers $customServers | Out-String
 Write-Output $output
 Assert-True ($LASTEXITCODE -eq 0) "install exited $LASTEXITCODE"
 Assert-Installed 30
@@ -273,6 +275,8 @@ Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "runs.jsonl.lock gran
 & $Exe install --keep-settings
 Assert-True ($LASTEXITCODE -eq 0) "update exited $LASTEXITCODE"
 Assert-Installed 30
+$updatedArgs = (Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync').Actions[0].Arguments
+Assert-True ($updatedArgs -like "*--servers `"$customServers`"*") "update dropped the servers: $updatedArgs"
 Assert-FreshRun 'update'
 
 # 2. Reinstall over it: same result, and the original backup is kept.

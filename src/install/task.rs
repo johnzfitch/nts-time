@@ -258,16 +258,53 @@ fn settings_in(xml: &str) -> Result<(Option<String>, u32), String> {
             format!("the installed task's interval {interval} is not 1 to 1440 minutes")
         })?;
     let arguments = element("Arguments").ok_or("the installed task has no arguments")?;
-    let servers = match arguments.split_once(" --servers \"") {
-        None => None,
-        Some((_, rest)) => Some(
-            rest.split_once('"')
-                .ok_or("the installed task's --servers has no closing quote")?
-                .0
-                .to_string(),
+    let words = split_arguments(&arguments);
+    let servers = match words.iter().position(|w| w == "--servers") {
+        Some(i) => Some(
+            words
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("the installed task's --servers has no value")?
+                .clone(),
         ),
+        // Mentioned but not as a word of its own: unreadable, so not the defaults either.
+        None if arguments.contains("--servers") => {
+            return Err(format!(
+                "cannot read --servers in the installed task's arguments: {arguments}"
+            ));
+        }
+        None => None,
     };
     Ok((servers, minutes))
+}
+
+/// Command-line words as the task's arguments hold them: split at spaces outside double
+/// quotes, the quotes dropped. Enough for what setup (and 0.1.0's install.ps1, which quoted
+/// every word after --log) wrote; neither puts a quote inside a word.
+fn split_arguments(text: &str) -> Vec<String> {
+    let (mut words, mut word, mut quoted, mut any) = (vec![], String::new(), false, false);
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if any {
+                    words.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            c => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push(word);
+    }
+    words
 }
 
 /// Whole minutes in a duration as Task Scheduler writes one: PT15M, PT1H30M, P1D. `None` for
@@ -434,6 +471,35 @@ mod tests {
         }
         let two_days = x.replace("PT15M", "P2D");
         assert!(settings_in(&two_days).is_err());
+        // 0.1.0's install.ps1 quoted the option too.
+        let old = definition(
+            "nts-time.exe",
+            r#"--apply --log "C:\x\runs.jsonl" "--servers" "a.example=one,b.example=two""#,
+            15,
+            "2026-11-29T10:01:00Z",
+            false,
+        );
+        assert_eq!(
+            settings_in(&old).unwrap().0.as_deref(),
+            Some("a.example=one,b.example=two")
+        );
+        // Present but not readable: an error, never the defaults.
+        let odd = definition(
+            "nts-time.exe",
+            r#"--apply --servers=a.example=one"#,
+            15,
+            "2026-11-29T10:01:00Z",
+            false,
+        );
+        assert!(settings_in(&odd).is_err());
+        let empty = definition(
+            "nts-time.exe",
+            r#"--apply --servers"#,
+            15,
+            "2026-11-29T10:01:00Z",
+            false,
+        );
+        assert!(settings_in(&empty).is_err());
     }
 
     #[test]
