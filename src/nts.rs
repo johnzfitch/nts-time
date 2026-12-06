@@ -60,6 +60,38 @@ pub(crate) fn to_ntp(t: SystemTime) -> Result<(NtpTimestamp, u128), String> {
     ))
 }
 
+/// Runs every future concurrently on the current task and returns their outputs in the
+/// order given, whatever order they finish in. `progress(done, total)` is called as each one
+/// finishes. (A local stand-in for `futures::future::join_all`, without the dependency.)
+pub(crate) async fn join_in_order<F: Future>(
+    futures: impl IntoIterator<Item = F>,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Vec<F::Output> {
+    let mut pending: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut out: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
+    let (total, mut done) = (pending.len(), 0);
+    std::future::poll_fn(|cx| {
+        for (slot, fut) in out.iter_mut().zip(pending.iter_mut()) {
+            if slot.is_none()
+                && let std::task::Poll::Ready(v) = fut.as_mut().poll(cx)
+            {
+                *slot = Some(v);
+                done += 1;
+                progress(done, total);
+            }
+        }
+        if done == total {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    out.into_iter()
+        .map(|v| v.expect("every future finished"))
+        .collect()
+}
+
 pub(crate) async fn query_server(
     ke: &KeyExchangeClient,
     host: &str,
@@ -300,6 +332,39 @@ pub(crate) fn datagram_error(e: &std::io::Error) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_are_queried_concurrently_and_reported_in_order() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        let out = rt.block_on(join_in_order(
+            [300u64, 200, 100].map(|ms| async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                ms
+            }),
+            &mut |done, total| seen.push((done, total)),
+        ));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            out,
+            [300, 200, 100],
+            "results in the order given, not finishing order"
+        );
+        assert_eq!(seen, [(1, 3), (2, 3), (3, 3)]);
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "ran one after another: {elapsed:?}"
+        );
+        let empty: Vec<u8> = rt.block_on(join_in_order(
+            Vec::<std::future::Ready<u8>>::new(),
+            &mut |_, _| {},
+        ));
+        assert!(empty.is_empty());
+    }
 
     #[tokio::test]
     async fn malformed_datagram_does_not_discard_later_authenticated_reply() {

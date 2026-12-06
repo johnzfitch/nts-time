@@ -144,7 +144,7 @@ fn run_and_report(cfg: &Config) -> i32 {
     }
 }
 
-/// The run itself, without printing: `progress(done, total)` is called after each server.
+/// The run itself, without printing: `progress(done, total)` is called as each server finishes.
 /// Appends the JSON line to `--log` and returns the run with its exit code.
 fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run, i32), String> {
     let started = SystemTime::now()
@@ -174,14 +174,13 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         .build()
         .expect("tokio runtime");
     let ke = KeyExchangeClient::new(&NtsClientConfig::default()).expect("NTS-KE client");
-    let servers: Vec<ServerResult> = rt.block_on(async {
-        let mut out = Vec::new();
-        for (h, g) in &cfg.servers {
-            out.push(query_server(&ke, h, g, cfg.samples).await);
-            progress(out.len(), cfg.servers.len());
-        }
-        out
-    });
+    // All servers at once: a run takes as long as the slowest server, not the sum of them,
+    // so servers that are down cost one timeout between them instead of one each.
+    let queries = cfg
+        .servers
+        .iter()
+        .map(|(h, g)| query_server(&ke, h, g, cfg.samples));
+    let servers: Vec<ServerResult> = rt.block_on(nts::join_in_order(queries, progress));
 
     let selection = select(&servers, cfg.min_agree);
     let (action, detail, code) = match selection.offset {
