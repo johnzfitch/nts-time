@@ -201,7 +201,7 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
             3,
         ),
         Some(o) if !cfg.apply => (format!("dry run: would correct {o:+.6} s"), None, 0),
-        Some(o) => match clock::correct(o, cfg.step_threshold, cfg.max_slew_ppm) {
+        Some(o) => match clock::correct(o, cfg.step_threshold, cfg.max_slew_ppm, cfg.max_offset) {
             Ok(rep) => (rep.summary(), Some(rep), 0),
             Err(e) => (format!("failed: {e}"), None, 1),
         },

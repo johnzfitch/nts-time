@@ -177,10 +177,48 @@ fn slew_plan(inc: u64, offset: f64, ppm: f64) -> Option<(u64, f64, Duration)> {
     Some((adjustment, rate, duration))
 }
 
+/// What follows a slew that was to move the clock by `offset` and moved it by `achieved`,
+/// at `rate` (fraction) for `seconds`.
+#[derive(Debug, PartialEq)]
+enum AfterSlew {
+    /// Close enough to what was asked.
+    Done,
+    /// The slew misbehaved (wrong sign, or far off): step the rest.
+    Step(f64),
+    /// Refused: the clock moved more than the slew could have made it, so something else
+    /// set it meanwhile and `offset` is stale; or the rest is over `--max-offset`.
+    Refuse(String),
+}
+
+fn after_slew(offset: f64, achieved: f64, rate: f64, seconds: f64, max_offset: f64) -> AfterSlew {
+    if (achieved - offset).abs() <= 0.5 * offset.abs() + 50e-6 {
+        return AfterSlew::Done;
+    }
+    // At its rate the slew can move the clock by `reach` at most, in either direction (a
+    // wrong sign is the misbehaviour the step is for). Past that, plus a millisecond for
+    // the measurement itself, the clock was set by something else.
+    let reach = rate * seconds;
+    if !achieved.is_finite() || achieved.abs() > reach + 1e-3 {
+        return AfterSlew::Refuse(format!(
+            "the clock moved {achieved:+.6} s during a slew that could move it {reach:.6} s at most: something else set it, so the measured offset no longer holds; not correcting further"
+        ));
+    }
+    let rest = offset - achieved;
+    if rest.abs() > max_offset {
+        return AfterSlew::Refuse(format!(
+            "after a misbehaving slew the rest, {rest:+.6} s, is over --max-offset {max_offset}"
+        ));
+    }
+    AfterSlew::Step(rest)
+}
+
+/// Moves the clock by `offset`, which the caller has checked against `max_offset`; any step
+/// after a slew is checked against it again.
 pub fn correct(
     offset: f64,
     step_threshold: f64,
     max_slew_ppm: f64,
+    max_offset: f64,
 ) -> Result<ActionReport, String> {
     validate_settings(step_threshold, max_slew_ppm)?;
     if !offset.is_finite() {
@@ -208,16 +246,21 @@ pub fn correct(
     let (s1, i1) = (SystemTime::now(), Instant::now());
     let achieved = (sys_secs(s1) - sys_secs(s0)) - (i1 - i0).as_secs_f64();
     // If the slew did not do what was asked (wrong sign or far off), step the remainder
-    // so a misbehaving rate API can never accumulate error.
-    if (achieved - offset).abs() > 0.5 * offset.abs() + 50e-6 {
-        let mut rep = step(offset - achieved)?;
-        rep.kind = "slew-failed-then-step";
-        rep.requested = offset;
-        rep.achieved += achieved;
-        rep.slew_ppm = Some(rate * 1e6);
-        rep.slew_seconds = Some(seconds);
-        rep.time_increment_100ns = Some(inc);
-        return Ok(rep);
+    // so a misbehaving rate API can never accumulate error; unless the clock was set by
+    // something else meanwhile (see `after_slew`).
+    match after_slew(offset, achieved, rate, seconds, max_offset) {
+        AfterSlew::Done => {}
+        AfterSlew::Refuse(why) => return Err(why),
+        AfterSlew::Step(rest) => {
+            let mut rep = step(rest)?;
+            rep.kind = "slew-failed-then-step";
+            rep.requested = offset;
+            rep.achieved += achieved;
+            rep.slew_ppm = Some(rate * 1e6);
+            rep.slew_seconds = Some(seconds);
+            rep.time_increment_100ns = Some(inc);
+            return Ok(rep);
+        }
     }
     Ok(ActionReport {
         kind: "slew",
@@ -353,6 +396,36 @@ fn step_target(now_100ns: i128, offset: f64) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slew_is_followed_by_a_step_only_when_the_slew_explains_the_clock() {
+        // +1 ms at 500 ppm: 2 s of slewing, reach 1 ms.
+        let (rate, seconds) = (500e-6, 2.0);
+        assert_eq!(
+            after_slew(0.001, 0.00098, rate, seconds, 1.0),
+            AfterSlew::Done
+        );
+        // Wrong sign, the misbehaviour this recovery is for: step the rest.
+        assert_eq!(
+            after_slew(0.001, -0.001, rate, seconds, 1.0),
+            AfterSlew::Step(0.002)
+        );
+        // Codex's case: someone set the clock an hour ahead meanwhile. Stepping the "rest"
+        // would have moved it -3599.999 s past a 1 s --max-offset.
+        assert!(matches!(
+            after_slew(0.001, 3600.001, rate, seconds, 1.0),
+            AfterSlew::Refuse(why) if why.contains("something else set it")
+        ));
+        assert!(matches!(
+            after_slew(0.001, f64::NAN, rate, seconds, 1.0),
+            AfterSlew::Refuse(_)
+        ));
+        // A rest the slew explains, but over the cap.
+        assert!(matches!(
+            after_slew(0.1, -0.1, 500e-6, 200.0, 0.15),
+            AfterSlew::Refuse(why) if why.contains("--max-offset")
+        ));
+    }
 
     #[test]
     fn slew_plan_preserves_direction_and_default_duration() {
