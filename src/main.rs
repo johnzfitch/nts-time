@@ -34,6 +34,9 @@ pub(crate) use select::{Selection, select};
 struct Run {
     version: &'static str,
     started_unix: f64,
+    /// When the run was done, by the clock as it left it: after any correction, so how long
+    /// ago it ran can be told even when it moved the clock a long way.
+    finished_unix: f64,
     apply: bool,
     servers: Vec<ServerResult>,
     selection: Selection,
@@ -229,6 +232,7 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
     let run = Run {
         version: env!("CARGO_PKG_VERSION"),
         started_unix: started,
+        finished_unix: unix_now(),
         apply: cfg.apply,
         servers,
         selection,
@@ -274,11 +278,19 @@ pub(crate) const EXIT_BUSY: i32 = 4;
 /// The run went well but its line could not be added to `--log`.
 pub(crate) const EXIT_NOT_LOGGED: i32 = 5;
 
+/// Now, in seconds since 1970 (0 for a clock before then).
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
 /// The record of a run that did not start because another held the clock.
 fn skipped(cfg: &Config, started: f64) -> (Run, i32) {
     let run = Run {
         version: env!("CARGO_PKG_VERSION"),
         started_unix: started,
+        finished_unix: unix_now(),
         apply: cfg.apply,
         servers: vec![],
         selection: select(&[], cfg.min_agree),

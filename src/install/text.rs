@@ -175,15 +175,20 @@ pub(super) fn describe_run(v: &serde_json::Value) -> String {
 /// have been set back a little since, by that run itself for one.
 const FUTURE_TOLERANCE: f64 = 120.0;
 
-/// Seconds since a runs.jsonl line's run started, by this PC's clock. `None` when the line
-/// has no start time, or one so far ahead of now that the clock must have been set back
+/// Seconds since a runs.jsonl line's run finished, by this PC's clock: by the clock as the
+/// run left it (`finished_unix`), so a run that set the clock forward an hour does not look
+/// an hour old; by when it started for a line from before that was recorded. `None` when
+/// the line has neither, or one so far ahead of now that the clock must have been set back
 /// since: how long ago it ran is then unknown.
 pub(super) fn age(v: &serde_json::Value) -> Option<f64> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs_f64();
-    let age = now - v["started_unix"].as_f64()?;
+    let when = v["finished_unix"]
+        .as_f64()
+        .or_else(|| v["started_unix"].as_f64())?;
+    let age = now - when;
     (age.is_finite() && age >= -FUTURE_TOLERANCE).then_some(age.max(0.0))
 }
 
@@ -392,6 +397,11 @@ mod tests {
         );
         assert_eq!(ago(&serde_json::json!({})), "time unknown");
         assert_eq!(age(&serde_json::json!({"started_unix": "x"})), None);
+        // Codex's case: a run that stepped the clock an hour forward started "an hour ago"
+        // by the corrected clock, but finished just now.
+        let stepped =
+            serde_json::json!({"started_unix": now - 3_600.0, "finished_unix": now - 2.0});
+        assert_eq!(ago(&stepped), "just now");
     }
 
     #[test]
@@ -511,6 +521,7 @@ mod tests {
             crate::Run {
                 version: "test",
                 started_unix: 0.0,
+                finished_unix: 0.0,
                 apply: false,
                 servers,
                 selection,

@@ -426,6 +426,13 @@ mod tests {
             ),
             Health::Overdue
         );
+        // Right after a run that stepped the clock forward an hour: kept, not overdue.
+        let stepped = serde_json::json!({
+            "started_unix": now - 3_610.0,
+            "finished_unix": now - 5.0,
+            "action_detail": {"kind": "step"},
+        });
+        assert_eq!(Health::of(Some(&stepped), 15), Health::Keeping);
     }
 
     fn args(list: &[&str]) -> Vec<String> {
