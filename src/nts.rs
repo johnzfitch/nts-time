@@ -152,6 +152,26 @@ fn unanswered(error: &str) -> bool {
     error.starts_with("no valid response") || error.starts_with("send") || error.starts_with("recv")
 }
 
+/// The resolver's addresses with IPv4 and IPv6 taking turns, starting with the family the
+/// resolver put first (as Happy Eyeballs, RFC 8305, orders them), so that the second address
+/// tried is of the other family whenever there is one. Otherwise a PC without a working IPv6
+/// route could spend every try on a name's IPv6 addresses and never reach its IPv4 ones.
+/// Within a family, the resolver's order is kept.
+fn alternate_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first() else {
+        return addrs;
+    };
+    let first_v4 = first.is_ipv4();
+    let (mut same, mut other): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) =
+        addrs.into_iter().partition(|a| a.is_ipv4() == first_v4);
+    let mut out = Vec::with_capacity(same.len() + other.len());
+    while !same.is_empty() || !other.is_empty() {
+        out.extend(same.pop_front());
+        out.extend(other.pop_front());
+    }
+    out
+}
+
 /// A UDP socket connected to `addr`.
 async fn connect_udp(addr: SocketAddr) -> Result<UdpSocket, String> {
     let bind = if addr.is_ipv4() {
@@ -318,7 +338,7 @@ async fn key_exchange(
         }
     }
     let name = format!("{}:{}", res.remote, res.port);
-    let mut addrs = addrs.into_iter();
+    let mut addrs = alternate_families(addrs).into_iter();
     let mut problems = vec![];
     for addr in addrs.by_ref() {
         match connect_udp(addr).await {
@@ -517,6 +537,26 @@ mod tests {
         assert!(!unanswered("kiss-o'-death RATE"));
         assert!(!unanswered("server reports itself unsynchronised"));
         assert!(!unanswered("implausible timestamps (delay 3.000000 s)"));
+    }
+
+    #[test]
+    fn the_second_address_tried_is_of_the_other_family() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (v6a, v6b, v6c) = (
+            a("[2001:db8::1]:123"),
+            a("[2001:db8::2]:123"),
+            a("[2001:db8::3]:123"),
+        );
+        let (v4a, v4b) = (a("192.0.2.1:123"), a("192.0.2.2:123"));
+        // Codex's case: three IPv6 addresses ahead of the IPv4 ones.
+        assert_eq!(
+            alternate_families(vec![v6a, v6b, v6c, v4a, v4b]),
+            vec![v6a, v4a, v6b, v4b, v6c]
+        );
+        assert_eq!(alternate_families(vec![v4a, v4b, v6a]), vec![v4a, v6a, v4b]);
+        // One family: the resolver's order exactly.
+        assert_eq!(alternate_families(vec![v6c, v6a, v6b]), vec![v6c, v6a, v6b]);
+        assert_eq!(alternate_families(vec![]), vec![]);
     }
 
     /// Answers each request on `server` as a synchronised stratum-1 server would.
