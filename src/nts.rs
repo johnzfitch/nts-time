@@ -95,12 +95,29 @@ pub(crate) async fn join_in_order<F: Future>(
         .collect()
 }
 
-pub(crate) async fn query_server(
+/// A server's NTS session after key exchange, ready to be sampled.
+pub(crate) struct Session {
+    cookies: Vec<Vec<u8>>,
+    c2s: Box<dyn Cipher>,
+    s2c: Box<dyn Cipher>,
+    sock: UdpSocket,
+}
+
+/// Phase one for a server: NTS key exchange, resolving the NTP address and connecting the
+/// socket. `None` (with `error` set) when any of that fails.
+///
+/// Kept apart from sampling because key exchange is not all asynchronous: on Windows the
+/// certificate check (`CertGetCertificateChain`, which may fetch revocation data for up to
+/// 10 s) and the TLS handshake's own computation block the thread. Every server shares one
+/// thread, so a block during another server's exchange would delay reading its reply and
+/// add to its measured delay. `main` therefore finishes every key exchange before any
+/// server is timed.
+pub(crate) async fn connect_server(
     ke: &KeyExchangeClient,
     host: &str,
     group: &str,
     n: usize,
-) -> ServerResult {
+) -> (ServerResult, Option<Session>) {
     let mut r = ServerResult {
         host: host.into(),
         group: group.into(),
@@ -111,8 +128,32 @@ pub(crate) async fn query_server(
         best: None,
         error: None,
     };
-    if let Err(e) = query_inner(ke, &mut r, n).await {
-        r.error = Some(e);
+    match key_exchange(ke, &mut r, n).await {
+        Ok(session) => (r, Some(session)),
+        Err(e) => {
+            r.error = Some(e);
+            (r, None)
+        }
+    }
+}
+
+/// Phase two for a server: the authenticated NTP exchanges, keeping the lowest-delay sample.
+pub(crate) async fn sample_server(mut r: ServerResult, session: Option<Session>) -> ServerResult {
+    if let Some(session) = session {
+        let c2s: Option<&dyn Cipher> = Some(session.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(session.s2c.as_ref());
+        for (i, cookie) in session.cookies.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            match one_sample(&session.sock, cookie, &c2s, &s2c, Duration::from_secs(3)).await {
+                Ok(s) => r.samples.push(s),
+                Err(e) => r.sample_errors.push(e),
+            }
+        }
+        if r.samples.is_empty() {
+            r.error = Some("no valid authenticated responses".into());
+        }
     }
     r.best = r
         .samples
@@ -122,11 +163,11 @@ pub(crate) async fn query_server(
     r
 }
 
-pub(crate) async fn query_inner(
+async fn key_exchange(
     ke: &KeyExchangeClient,
     r: &mut ServerResult,
     n: usize,
-) -> Result<(), String> {
+) -> Result<Session, String> {
     let ke_start = Instant::now();
     let tcp = timeout(
         Duration::from_secs(5),
@@ -148,8 +189,6 @@ pub(crate) async fn query_inner(
     // Each request consumes its own cookie; cookies are never reused.
     let cookies: Vec<Vec<u8>> = (0..n).filter_map(|_| nts.get_cookie()).collect();
     let (c2s, s2c) = (*nts).get_keys();
-    let c2s: Option<&dyn Cipher> = Some(c2s.as_ref());
-    let s2c: Option<&dyn Cipher> = Some(s2c.as_ref());
 
     let addr = timeout(
         Duration::from_secs(5),
@@ -172,20 +211,12 @@ pub(crate) async fn query_inner(
     sock.connect(addr)
         .await
         .map_err(|e| format!("connect udp: {e}"))?;
-
-    for (i, cookie) in cookies.iter().enumerate() {
-        if i > 0 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        match one_sample(&sock, cookie, &c2s, &s2c, Duration::from_secs(3)).await {
-            Ok(s) => r.samples.push(s),
-            Err(e) => r.sample_errors.push(e),
-        }
-    }
-    if r.samples.is_empty() {
-        return Err("no valid authenticated responses".into());
-    }
-    Ok(())
+    Ok(Session {
+        cookies,
+        c2s,
+        s2c,
+        sock,
+    })
 }
 
 pub(crate) async fn one_sample(
@@ -269,8 +300,11 @@ pub(crate) async fn one_sample(
             return Err(format!("kiss-o'-death {:?}", resp.reference_id()));
         }
         // statime-ntp no longer exports its mode, leap or timestamp types, so those fields are
-        // read from the NTPv4 header bytes. The header is NTS associated data: deserialize()
-        // above has already authenticated it.
+        // read from the NTPv4 header bytes. The header is NTS associated data, and it is
+        // authenticated by this point: deserialize() checked the authenticator if there was
+        // one, valid_server_response(id, true) required our identifier inside the
+        // authenticated part, and the one reply allowed without an authenticator, the NTS
+        // NAK, was turned away above. Keep these field reads after all three.
         let raw = &rbuf[..n];
         if resp.version() != NtpVersion::V4 || raw[0] & 0x07 != 4 {
             return Err("unexpected version or mode".into());

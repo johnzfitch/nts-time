@@ -26,7 +26,7 @@ mod runlog;
 mod select;
 
 pub(crate) use cli::{Config, parse_args, usage};
-pub(crate) use nts::{ServerResult, query_server};
+pub(crate) use nts::{ServerResult, connect_server, sample_server};
 pub(crate) use output::{open_output, printable, save_slew_test};
 pub(crate) use select::{Selection, select};
 
@@ -176,12 +176,20 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         .expect("tokio runtime");
     let ke = KeyExchangeClient::new(&NtsClientConfig::default()).expect("NTS-KE client");
     // All servers at once: a run takes as long as the slowest server, not the sum of them,
-    // so servers that are down cost one timeout between them instead of one each.
-    let queries = cfg
-        .servers
-        .iter()
-        .map(|(h, g)| query_server(&ke, h, g, cfg.samples));
-    let servers: Vec<ServerResult> = rt.block_on(nts::join_in_order(queries, progress));
+    // so servers that are down cost one timeout between them instead of one each. In two
+    // phases, every key exchange before any timing, because key exchange can block the
+    // thread the timing shares (see `nts::connect_server`).
+    let servers: Vec<ServerResult> = rt.block_on(async {
+        let connections = cfg
+            .servers
+            .iter()
+            .map(|(h, g)| connect_server(&ke, h, g, cfg.samples));
+        let connected = nts::join_in_order(connections, &mut |_, _| {}).await;
+        let sampling = connected
+            .into_iter()
+            .map(|(result, session)| sample_server(result, session));
+        nts::join_in_order(sampling, progress).await
+    });
 
     let selection = select(&servers, cfg.min_agree);
     let (action, detail, code) = match selection.offset {
