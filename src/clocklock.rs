@@ -45,8 +45,8 @@ impl Drop for ClockLock {
 pub(crate) enum Acquired {
     // Never read: held for its Drop.
     Held(#[allow(dead_code)] ClockLock),
-    /// There is no data folder, so nts-time is not installed and there is no task to keep
-    /// out of the way.
+    /// There is no data folder to hold the lock in (`acquire` only; see
+    /// [`acquire_for_clock_change`]).
     NotInstalled,
     /// Another run held it for all of the wait.
     Busy,
@@ -58,8 +58,25 @@ pub(crate) fn acquire(dir: &Path, wait: Duration) -> Result<Acquired, String> {
 
 fn acquire_with(dir: &Path, wait: Duration, sddl: &str) -> Result<Acquired, String> {
     let path = dir.join(FILE_NAME);
-    let name = wide(&path);
-    let descriptor = Descriptor::from_sddl(sddl)?;
+    hold(&path, wait, sddl).map_err(|e| {
+        if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            format!(
+                "{NEEDS_ADMIN} ({} is for administrators only)",
+                path.display()
+            )
+        } else {
+            format!("{}: {e}", path.display())
+        }
+    })
+}
+
+/// Opens `path` as a lock: created with `sddl` if it is not there, held open with no
+/// sharing, and waited for up to `wait` while another process holds it. A missing folder is
+/// `NotInstalled`; any other failure is the Windows error. Shared by the clock lock and the
+/// run log's lock (`runlog::lock`).
+pub(crate) fn hold(path: &Path, wait: Duration, sddl: &str) -> std::io::Result<Acquired> {
+    let name = wide(path);
+    let descriptor = Descriptor::from_sddl(sddl).map_err(std::io::Error::other)?;
     let attributes = descriptor.attributes();
     let deadline = Instant::now() + wait;
     loop {
@@ -80,33 +97,43 @@ fn acquire_with(dir: &Path, wait: Duration, sddl: &str) -> Result<Acquired, Stri
         match unsafe { GetLastError() } {
             ERROR_PATH_NOT_FOUND | ERROR_FILE_NOT_FOUND => return Ok(Acquired::NotInstalled),
             ERROR_SHARING_VIOLATION if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(100));
             }
             ERROR_SHARING_VIOLATION => return Ok(Acquired::Busy),
-            ERROR_ACCESS_DENIED => {
-                return Err(format!(
-                    "changing the clock needs an administrator prompt ({} is for administrators only)",
-                    path.display()
-                ));
-            }
-            e => {
-                return Err(format!(
-                    "{}: {}",
-                    path.display(),
-                    std::io::Error::from_raw_os_error(e as i32)
-                ));
-            }
+            e => return Err(std::io::Error::from_raw_os_error(e as i32)),
         }
     }
 }
 
-/// The lock in the installed data folder.
-pub(crate) fn acquire_installed(wait: Duration) -> Result<Acquired, String> {
-    match crate::install::Paths::new() {
-        Ok(p) => acquire(&p.data_dir, wait),
-        Err(_) => Ok(Acquired::NotInstalled),
+/// The lock in nts-time's data folder, for a run that is about to change the clock: held,
+/// or `Busy`, never `NotInstalled`. A copy run by hand on a PC where nts-time was never
+/// installed must still keep out of the way of another such copy, so a missing data folder
+/// is created first, exactly as setup creates it (and as it stays after an uninstall).
+/// Without a lock the run does not go ahead.
+pub(crate) fn acquire_for_clock_change(wait: Duration) -> Result<Acquired, String> {
+    let paths = crate::install::Paths::new()
+        .map_err(|e| format!("cannot find nts-time's data folder for {FILE_NAME}: {e}"))?;
+    let dir = &paths.data_dir;
+    if !dir.exists() {
+        // Unelevated, creating it would leave a folder owned by the user, which setup then
+        // refuses; changing the clock needs elevation anyway.
+        if !crate::install::os::is_elevated() {
+            return Err(NEEDS_ADMIN.into());
+        }
+        crate::install::acl::Checker::default()
+            .initialize_protected_directory(dir)
+            .map_err(|e| format!("cannot create {} for {FILE_NAME}: {e}", dir.display()))?;
+    }
+    match acquire(dir, wait)? {
+        Acquired::NotInstalled => Err(format!(
+            "{} disappeared before {FILE_NAME} could be created in it",
+            dir.display()
+        )),
+        held_or_busy => Ok(held_or_busy),
     }
 }
+
+const NEEDS_ADMIN: &str = "changing the clock needs an administrator prompt";
 
 #[cfg(test)]
 mod tests {

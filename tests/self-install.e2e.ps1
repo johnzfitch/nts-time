@@ -260,6 +260,13 @@ $lockAcl = Get-Acl -LiteralPath $lockFile
 Assert-True $lockAcl.AreAccessRulesProtected 'clock.lock must not inherit'
 $who = @($lockAcl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
 Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "clock.lock grants $($who -join ',')"
+# The log's own lock, which runs that skip the clock lock still take: not readable by users,
+# who could otherwise hold it open and keep every run from logging.
+$logLockAcl = Get-Acl -LiteralPath "$runs.lock"
+Assert-True $logLockAcl.AreAccessRulesProtected 'runs.jsonl.lock must not inherit'
+$who = @($logLockAcl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+# Only SYSTEM and Administrators: setup trusts nothing else in the data folder.
+Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "runs.jsonl.lock grants $($who -join ',')"
 
 # 2. Reinstall over it: same result, and the original backup is kept.
 & $Exe install
@@ -300,5 +307,24 @@ Assert-True (@($renames | Where-Object { $_ -like '*\nts-time.exe' }).Count -eq 
 & $Exe uninstall
 Assert-True ($LASTEXITCODE -eq 0) "uninstall with the download exited $LASTEXITCODE"
 Assert-Uninstalled $original
+
+# 6. A copy that was never installed still takes the clock lock: with no data folder, --apply
+#    creates it as setup would and holds clock.lock in it. The server cannot answer, so the
+#    run ends without agreement (exit 2) and the clock is not changed.
+$aside = "$dataDir.e2e-aside"
+if (Test-Path -LiteralPath $dataDir) { Move-Item -LiteralPath $dataDir $aside }
+try {
+    & $Exe --apply --servers 192.0.2.1=unreachable --min-agree 1 | Out-Host
+    $code = $LASTEXITCODE
+    Assert-True ($code -eq 2) "a never-installed --apply exited $code, expected 2"
+    Assert-True (Test-Path -LiteralPath (Join-Path $dataDir 'clock.lock')) 'a never-installed --apply took no clock lock'
+    $dirAcl = Get-Acl -LiteralPath $dataDir
+    Assert-True $dirAcl.AreAccessRulesProtected 'the data folder a never-installed run created must not inherit'
+    $owner = (New-Object Security.Principal.NTAccount $dirAcl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+    Assert-True ($owner -eq 'S-1-5-32-544') "the data folder a never-installed run created is owned by $owner"
+} finally {
+    Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $aside) { Move-Item -LiteralPath $aside $dataDir }
+}
 
 Write-Output "Self-install end-to-end: $script:checks assertions passed"

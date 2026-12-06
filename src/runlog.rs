@@ -26,6 +26,53 @@ pub(crate) const ROTATE_BYTES: u64 = 100 * 1024 * 1024;
 /// The archives together are kept under this.
 pub(crate) const KEEP_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// How long a run waits for another to finish with the log: closing off a month and
+/// zipping it takes seconds at most.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Held while this process rotates the log or appends to it; released on drop.
+pub(crate) struct LogLock(#[allow(dead_code)] crate::clocklock::ClockLock);
+
+/// For `<log>.lock`: SYSTEM and Administrators, nothing inherited. Not readable by other
+/// users, as files in the data folder otherwise are: anyone who could open it could hold it
+/// and keep every run from logging. Setup trusts nothing else in that folder, so this is
+/// what the task and elevated runs use.
+const LOCK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+/// The same plus its owner, for an unelevated run logging to a folder of its own, which
+/// could not open the lock again otherwise. Such a run cannot write in the data folder.
+const LOCK_SDDL_UNELEVATED: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+
+/// One writer of a log at a time, from rotation to the appended line. The clock lock does
+/// not cover that: dry runs and a run skipped for the clock lock write to the log without
+/// it, and two writers at once could interleave a line, or append to a log another is
+/// zipping and lose the line. The lock is a file beside the log, `<log>.lock`, held open
+/// with no sharing (see `clocklock::hold`).
+pub(crate) fn lock(path: &Path, wait: Duration) -> Result<LogLock, String> {
+    use crate::clocklock::{Acquired, hold};
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let lock_path = with_suffix(path, ".lock");
+    let sddl = if crate::install::os::is_elevated() {
+        LOCK_SDDL
+    } else {
+        LOCK_SDDL_UNELEVATED
+    };
+    match hold(&lock_path, wait, sddl) {
+        Ok(Acquired::Held(held)) => Ok(LogLock(held)),
+        Ok(Acquired::Busy) => Err(format!(
+            "another nts-time run kept {} busy for {} s; this run's line was not written",
+            path.display(),
+            wait.as_secs()
+        )),
+        Ok(Acquired::NotInstalled) => Err(format!(
+            "cannot lock log {}: its folder is missing",
+            path.display()
+        )),
+        Err(e) => Err(format!("cannot lock log {}: {e}", lock_path.display())),
+    }
+}
+
 /// Before a run's line is appended to the log at `path`: closes off an earlier month (or a
 /// log past `ROTATE_BYTES`) and tidies the archives. `now` is the run's start time. Returns
 /// what went wrong, if anything; the line can be appended either way.
@@ -447,6 +494,38 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         out.stdout
+    }
+
+    #[test]
+    fn one_writer_of_a_log_at_a_time() {
+        let dir = scratch("lock");
+        let log = dir.join("runs.jsonl");
+        let first = lock(&log, Duration::ZERO).unwrap();
+        let started = std::time::Instant::now();
+        let second = lock(&log, Duration::from_millis(300));
+        let error = second.err().expect("a second writer got the lock");
+        assert!(error.contains("busy"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        // Not readable by other users, unlike the folder it sits in: nothing inherited. Tests
+        // run unelevated, so the owner is in it too.
+        let info = crate::install::acl::security_of(&dir.join("runs.jsonl.lock"))
+            .unwrap()
+            .unwrap();
+        assert!(info.dacl_protected);
+        let sids: Vec<String> = info
+            .dacl
+            .unwrap()
+            .into_iter()
+            .filter_map(|a| a.sid)
+            .collect();
+        assert_eq!(sids, ["S-1-5-18", "S-1-5-32-544", "S-1-3-4"]);
+        drop(first);
+        let again = lock(&log, Duration::ZERO).unwrap();
+        // Rotation never takes the lock file for a log or an archive.
+        append(&log, &record(1)).unwrap();
+        drop(again);
+        assert_eq!(names(&dir), ["runs.jsonl", "runs.jsonl.lock"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

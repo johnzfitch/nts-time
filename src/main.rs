@@ -74,7 +74,7 @@ fn main() {
         return;
     }
     if args.as_slice() == ["--slew-test"] {
-        let _lock = match clocklock::acquire_installed(clocklock::WAIT) {
+        let _lock = match clocklock::acquire_for_clock_change(clocklock::WAIT) {
             Ok(clocklock::Acquired::Busy) => {
                 eprintln!("error: {BUSY}; try again when it has finished");
                 std::process::exit(EXIT_BUSY);
@@ -157,7 +157,7 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
     // slew, through the measurement, which another run's slew would spoil, to the log line,
     // which two runs must not append and rotate at once.
     let _lock = if cfg.apply {
-        match clocklock::acquire_installed(clocklock::WAIT)? {
+        match clocklock::acquire_for_clock_change(clocklock::WAIT)? {
             clocklock::Acquired::Busy => return Ok(skipped(cfg, started)),
             held => Some(held),
         }
@@ -208,14 +208,23 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
     };
 
     // After the clock is set: closing off last month's log is never in the way of that.
-    let log_rotation = cfg.log.as_ref().and_then(|path| {
-        let now = UNIX_EPOCH + std::time::Duration::from_secs_f64(started);
-        let problem = runlog::prepare(Path::new(path), now);
-        if let Some(p) = &problem {
-            eprintln!("warning: run log: {p}");
+    // Held from rotation until this run's line is in (see `runlog::lock`).
+    let log_lock = cfg
+        .log
+        .as_ref()
+        .map(|path| runlog::lock(Path::new(path), runlog::LOCK_WAIT));
+    let log_rotation = match (&cfg.log, &log_lock) {
+        (Some(path), Some(Ok(_))) => {
+            let now = UNIX_EPOCH + std::time::Duration::from_secs_f64(started);
+            let problem = runlog::prepare(Path::new(path), now);
+            if let Some(p) = &problem {
+                eprintln!("warning: run log: {p}");
+            }
+            problem
         }
-        problem
-    });
+        // log_run reports it, when the line cannot be written either.
+        _ => None,
+    };
 
     let run = Run {
         version: env!("CARGO_PKG_VERSION"),
@@ -228,24 +237,34 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         log_rotation,
     };
 
-    let code = log_run(cfg, &run, code);
+    let code = log_run(cfg, &run, code, log_lock);
     Ok((run, code))
 }
 
 /// Appends the run's line to `--log`. A run whose line is lost ends with its own exit code,
 /// even when it otherwise went well, so Task Scheduler shows the task as failing: nobody
-/// sees a SYSTEM task's console.
-fn log_run(cfg: &Config, run: &Run, code: i32) -> i32 {
+/// sees a SYSTEM task's console. `lock` is the log's lock, taken here if the caller has
+/// not already (`None`); the line is written only while it is held.
+fn log_run(
+    cfg: &Config,
+    run: &Run,
+    code: i32,
+    lock: Option<Result<runlog::LogLock, String>>,
+) -> i32 {
+    let Some(path) = &cfg.log else {
+        return code;
+    };
+    let path = Path::new(path);
     let line = serde_json::to_string(run).expect("serialize run");
-    match &cfg.log {
-        Some(path) => match runlog::append(Path::new(path), &line) {
-            Ok(()) => code,
-            Err(e) => {
-                eprintln!("warning: {e}");
-                if code == 0 { EXIT_NOT_LOGGED } else { code }
-            }
-        },
-        None => code,
+    let written = lock
+        .unwrap_or_else(|| runlog::lock(path, runlog::LOCK_WAIT))
+        .and_then(|_held| runlog::append(path, &line));
+    match written {
+        Ok(()) => code,
+        Err(e) => {
+            eprintln!("warning: {e}");
+            if code == 0 { EXIT_NOT_LOGGED } else { code }
+        }
     }
 }
 
@@ -268,7 +287,7 @@ fn skipped(cfg: &Config, started: f64) -> (Run, i32) {
         log_rotation: None,
     };
     eprintln!("warning: {BUSY}; this run was skipped");
-    let code = log_run(cfg, &run, EXIT_BUSY);
+    let code = log_run(cfg, &run, EXIT_BUSY, None);
     (run, code)
 }
 

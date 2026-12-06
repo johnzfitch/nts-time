@@ -193,7 +193,7 @@ Reference
 
 Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>4</samp> another nts-time run was changing the clock for a minute, this one did nothing &middot; <samp>5</samp> run went well but its line could not be added to `--log` &middot; <samp>64</samp> bad arguments.
 
-Only one run changes the clock at a time: `--apply` and `--slew-test` hold `%ProgramData%\nts-time\clock.lock`, which only SYSTEM and Administrators can open, from before the measurement until the run is logged.
+Only one run changes the clock at a time: `--apply` and `--slew-test` hold `%ProgramData%\nts-time\clock.lock`, which only SYSTEM and Administrators can open, from before the measurement until the run is logged. That holds for a copy run by hand on a PC where nts-time was never installed too: it creates the data folder as setup would, and won't change the clock without the lock. Writing to a `--log` has its own lock, `<log>.lock` beside it, so runs that don't change the clock (dry runs, skipped runs) can't interleave their lines or lose one to the monthly rotation.
 
 `nts-time install` takes `--servers`, `--interval MINUTES` (1&ndash;1440, default 15) and `--replace-domain-time`; `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it.
 
@@ -241,7 +241,7 @@ w32tm /stripchart /computer:time.nist.gov /dataonly /samples:3
   <dd>SmartScreen warns about programs it hasn't seen often, and releases aren't code-signed yet. Check the download against <code>SHA256SUMS.txt</code> or its attestation, then choose <b>More info</b> &rarr; <b>Run anyway</b>.</dd>
   <dt><samp>administrator approval was declined; nothing was changed</samp></dt>
   <dd>The UAC prompt was cancelled. Installing and uninstalling need administrator rights; the report-only run doesn't.</dd>
-  <dt><samp>SeSystemtimePrivilege not held</samp></dt>
+  <dt><samp>changing the clock needs an administrator prompt</samp> or <samp>SeSystemtimePrivilege not held</samp></dt>
   <dd><code>--apply</code> was run without admin rights. The scheduled task runs as SYSTEM, so this only happens when you run it by hand.</dd>
 </dl>
 
