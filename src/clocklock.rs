@@ -58,7 +58,7 @@ pub(crate) fn acquire(dir: &Path, wait: Duration) -> Result<Acquired, String> {
 
 fn acquire_with(dir: &Path, wait: Duration, sddl: &str) -> Result<Acquired, String> {
     let path = dir.join(FILE_NAME);
-    hold(&path, wait, sddl).map_err(|e| {
+    hold(&path, wait, Some(sddl)).map_err(|e| {
         if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
             format!(
                 "{NEEDS_ADMIN} ({} is for administrators only)",
@@ -70,14 +70,20 @@ fn acquire_with(dir: &Path, wait: Duration, sddl: &str) -> Result<Acquired, Stri
     })
 }
 
-/// Opens `path` as a lock: created with `sddl` if it is not there, held open with no
-/// sharing, and waited for up to `wait` while another process holds it. A missing folder is
+/// Opens `path` as a lock: created with `sddl` if it is not there (`None`: inheriting its
+/// folder's permissions), held open with no sharing, and waited for up to `wait` while another process holds it. A missing folder is
 /// `NotInstalled`; any other failure is the Windows error. Shared by the clock lock and the
 /// run log's lock (`runlog::lock`).
-pub(crate) fn hold(path: &Path, wait: Duration, sddl: &str) -> std::io::Result<Acquired> {
+pub(crate) fn hold(path: &Path, wait: Duration, sddl: Option<&str>) -> std::io::Result<Acquired> {
     let name = wide(path);
-    let descriptor = Descriptor::from_sddl(sddl).map_err(std::io::Error::other)?;
-    let attributes = descriptor.attributes();
+    let descriptor = sddl
+        .map(Descriptor::from_sddl)
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let attributes = descriptor.as_ref().map(Descriptor::attributes);
+    let attributes = attributes
+        .as_ref()
+        .map_or(std::ptr::null(), |a| a as *const _);
     let deadline = Instant::now() + wait;
     loop {
         let handle = unsafe {
@@ -85,7 +91,7 @@ pub(crate) fn hold(path: &Path, wait: Duration, sddl: &str) -> std::io::Result<A
                 name.as_ptr(),
                 FILE_GENERIC_READ,
                 0,
-                &attributes,
+                attributes,
                 OPEN_ALWAYS,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
@@ -277,7 +283,7 @@ mod tests {
             return;
         }
         const SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
-        let error = hold(&link, Duration::ZERO, SDDL)
+        let error = hold(&link, Duration::ZERO, Some(SDDL))
             .err()
             .expect("held a link as the lock");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");

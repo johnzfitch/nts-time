@@ -33,14 +33,21 @@ pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Held while this process rotates the log or appends to it; released on drop.
 pub(crate) struct LogLock(#[allow(dead_code)] crate::clocklock::ClockLock);
 
-/// For `<log>.lock`: SYSTEM and Administrators, nothing inherited. Not readable by other
-/// users, as files in the data folder otherwise are: anyone who could open it could hold it
-/// and keep every run from logging. Setup trusts nothing else in that folder, so this is
-/// what the task and elevated runs use.
+/// For `<log>.lock` in nts-time's data folder: SYSTEM and Administrators, nothing
+/// inherited. Not readable by other users, as files in that folder otherwise are: anyone
+/// who could open it could hold it and keep every run from logging. Setup trusts nothing
+/// else there.
 const LOCK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
-/// The same plus its owner, for an unelevated run logging to a folder of its own, which
-/// could not open the lock again otherwise. Such a run cannot write in the data folder.
-const LOCK_SDDL_UNELEVATED: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+
+/// The permissions a log's lock is made with, by where the log is, never by who happens to
+/// make it first: in the data folder (`data_dir`), [`LOCK_SDDL`]; anywhere else, the
+/// folder's own (`None`, inherited), so whoever may write that log may lock it, elevated or
+/// not, and who that is stays the folder owner's choice.
+fn lock_sddl(log_dir: &Path, data_dir: Option<&Path>) -> Option<&'static str> {
+    data_dir
+        .is_some_and(|d| crate::install::os::same_path(log_dir, d))
+        .then_some(LOCK_SDDL)
+}
 
 /// One writer of a log at a time, from rotation to the appended line. The clock lock does
 /// not cover that: dry runs and a run skipped for the clock lock write to the log without
@@ -53,12 +60,12 @@ pub(crate) fn lock(path: &Path, wait: Duration) -> Result<LogLock, String> {
         let _ = std::fs::create_dir_all(dir);
     }
     let lock_path = with_suffix(path, ".lock");
-    let sddl = if crate::install::os::is_elevated() {
-        LOCK_SDDL
-    } else {
-        LOCK_SDDL_UNELEVATED
-    };
-    match hold(&lock_path, wait, sddl) {
+    let data_dir = crate::install::Paths::new().ok().map(|p| p.data_dir);
+    let log_dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match hold(&lock_path, wait, lock_sddl(log_dir, data_dir.as_deref())) {
         Ok(Acquired::Held(held)) => Ok(LogLock(held)),
         Ok(Acquired::Busy) => Err(format!(
             "another nts-time run kept {} busy for {} s; this run's line was not written",
@@ -580,23 +587,21 @@ mod tests {
         let error = second.err().expect("a second writer got the lock");
         assert!(error.contains("busy"), "{error}");
         assert!(started.elapsed() >= Duration::from_millis(300));
-        // Not readable by other users, unlike the folder it sits in: nothing inherited. The
-        // owner is in it only when unelevated (tests run both ways: CI is elevated).
+        // Outside the data folder the lock has the folder's permissions, whoever made it
+        // (tests run both ways: CI is elevated), so the same writers can open it later.
         let info = crate::install::acl::security_of(&dir.join("runs.jsonl.lock"))
             .unwrap()
             .unwrap();
-        assert!(info.dacl_protected);
-        let sids: Vec<String> = info
-            .dacl
-            .unwrap()
-            .into_iter()
-            .filter_map(|a| a.sid)
-            .collect();
-        let mut expected = vec!["S-1-5-18", "S-1-5-32-544"];
-        if !crate::install::os::is_elevated() {
-            expected.push("S-1-3-4");
-        }
-        assert_eq!(sids, expected);
+        assert!(!info.dacl_protected, "{info:?}");
+        // In the data folder: SYSTEM and Administrators only, also when made unelevated.
+        let data = Path::new(r"C:\ProgramData\nts-time");
+        assert_eq!(lock_sddl(data, Some(data)), Some(LOCK_SDDL));
+        assert_eq!(
+            lock_sddl(Path::new(r"C:\ProgramData\NTS-TIME\"), Some(data)),
+            Some(LOCK_SDDL)
+        );
+        assert_eq!(lock_sddl(&dir, Some(data)), None);
+        assert_eq!(lock_sddl(&dir, None), None);
         drop(first);
         let again = lock(&log, Duration::ZERO).unwrap();
         // Rotation never takes the lock file for a log or an archive.
