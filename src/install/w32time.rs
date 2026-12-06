@@ -544,12 +544,19 @@ pub fn time_source() -> Result<(Option<String>, Option<String>), String> {
     Ok((own, policy))
 }
 
+/// The Type W32Time goes by: Group Policy's when it sets one, which takes precedence over
+/// the service's own.
+pub fn effective_type<'a>(own: Option<&'a str>, policy: Option<&'a str>) -> Option<&'a str> {
+    policy.or(own)
+}
+
 /// Whether nts-time may take over the clock from what sets it now (see [`time_source`]).
 /// Refused when Group Policy sets a source: W32Time would go on syncing by it, and two
 /// programs would set the clock. Refused when the PC follows its Windows domain (NT5DS, or
-/// AllSync, which includes it) unless the user says to replace that: sign-in to the domain
-/// depends on the domain's time, and someone else may be in charge of it. Not asked again
-/// once nts-time keeps the clock (Type NoSync): an update or repair goes ahead.
+/// AllSync, which includes it, as W32Time goes by: a policy NoSync overrides the service's
+/// own NT5DS) unless the user says to replace that: sign-in to the domain depends on the
+/// domain's time, and someone else may be in charge of it. Not asked again once nts-time
+/// keeps the clock (Type NoSync): an update or repair goes ahead.
 pub fn may_take_over(
     own: Option<&str>,
     policy: Option<&str>,
@@ -565,20 +572,22 @@ pub fn may_take_over(
             "Group Policy sets this PC's time source (Windows Time type {p}), so Windows would go on setting the clock alongside nts-time. Whoever manages this PC can change that policy; nothing was changed"
         ));
     }
-    if is(own, &["NT5DS", "AllSync"]) && !replace_domain_time {
+    let effective = effective_type(own, policy);
+    if is(effective, &["NT5DS", "AllSync"]) && !replace_domain_time {
         return Err(format!(
-            "this PC takes its time from its Windows domain (type {}), which domain sign-in relies on: sign-in fails when this PC's clock is more than 5 minutes from the domain controllers', and nts-time follows its NTS servers, not the domain. If the domain controllers keep accurate time and you want nts-time anyway, run \"nts-time install --replace-domain-time\" from an administrator prompt; nothing was changed",
-            own.unwrap_or_default()
+            "this PC takes its time from its Windows domain (type {}), which domain sign-in relies on: sign-in fails when this PC's clock is too far from the domain controllers' (by default more than 5 minutes; the domain's Kerberos policy sets it), and nts-time follows its NTS servers, not the domain. If the domain controllers keep accurate time and you want nts-time anyway, run \"nts-time install --replace-domain-time\" from an administrator prompt; nothing was changed",
+            effective.unwrap_or_default()
         ));
     }
     Ok(())
 }
 
-/// Whether W32Time's sync is off (Type NoSync), which is the case exactly while nts-time is
-/// the time source. Readable by any account.
+/// Whether W32Time's sync is off (Type NoSync, as it goes by: see [`effective_type`]),
+/// which is the case exactly while nts-time is the time source. Readable by any account.
 pub fn sync_is_off() -> Result<bool, String> {
-    let kind = Key::open(PARAMETERS, false)?.get_string("Type")?;
-    Ok(kind.is_some_and(|k| k.eq_ignore_ascii_case("NoSync")))
+    let (own, policy) = time_source()?;
+    Ok(effective_type(own.as_deref(), policy.as_deref())
+        .is_some_and(|k| k.eq_ignore_ascii_case("NoSync")))
 }
 
 /// Writes a validated backup back, or Windows 11's defaults when there is none.
@@ -668,12 +677,20 @@ mod tests {
             let e = may_take_over(Some("NTP"), Some(policy), true).unwrap_err();
             assert!(e.contains("Group Policy"), "{e}");
         }
-        // A policy that turns sync off is no rival.
+        // A policy that turns sync off is no rival, and W32Time goes by it over its own
+        // domain setting (Codex's case): no --replace-domain-time needed.
         assert!(may_take_over(Some("NTP"), Some("NoSync"), false).is_ok());
+        assert!(may_take_over(Some("NT5DS"), Some("NoSync"), false).is_ok());
+        assert_eq!(
+            effective_type(Some("NT5DS"), Some("NoSync")),
+            Some("NoSync")
+        );
+        assert_eq!(effective_type(Some("NT5DS"), None), Some("NT5DS"));
         // Domain time: only when asked for, and not asked again once nts-time keeps it.
         for own in ["NT5DS", "AllSync", "nt5ds"] {
             let e = may_take_over(Some(own), None, false).unwrap_err();
             assert!(e.contains("--replace-domain-time"), "{e}");
+            assert!(e.contains("by default more than 5 minutes"), "{e}");
             assert!(may_take_over(Some(own), None, true).is_ok());
         }
     }
