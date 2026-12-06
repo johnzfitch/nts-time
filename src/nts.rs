@@ -621,20 +621,25 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
     }
 
-    /// The mode and leap checks read the header bytes themselves since the move to
-    /// statime-ntp, so both are tested here: an authenticated, otherwise genuine reply with a
-    /// wrong mode or leap bits 3 must not become a sample.
+    /// The mode, leap and server timestamps are read from the header bytes themselves since
+    /// the move to statime-ntp, so all of them are tested here on authenticated, otherwise
+    /// genuine replies. The server's receive (T2) and transmit (T3) times differ, so a swap
+    /// or a duplicate of the two byte ranges shows up in the sample.
     #[tokio::test]
-    async fn authenticated_reply_with_wrong_mode_or_unsynchronised_leap_is_rejected() {
+    async fn header_fields_read_from_the_bytes_are_checked_and_used() {
         let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
-        // (leap, mode, what one_sample must report)
-        for (leap, mode, expected) in [
-            (0, 3, "version or mode"), // client mode, echoed back
-            (0, 5, "version or mode"), // broadcast
-            (3, 4, "unsynchronised"),  // leap bits 3
-            (0, 4, ""),                // control: the same reply, correct fields
+        // (leap, mode, T2 and T3 in ms after the request arrived, what one_sample must report;
+        // empty when the reply must be accepted)
+        for (leap, mode, t2_ms, t3_ms, expected) in [
+            (0, 3, 100_000, 100_010, "version or mode"), // client mode, echoed back
+            (0, 5, 100_000, 100_010, "version or mode"), // broadcast
+            (3, 4, 100_000, 100_010, "unsynchronised"),  // leap bits 3
+            (0, 4, 100_010, 100_000, "implausible"),     // sent before it was received
+            (0, 4, 100_000, 100_010, ""),                // no leap second pending
+            (1, 4, 100_000, 100_010, ""),                // leap second to be inserted
+            (2, 4, 100_000, 100_010, ""),                // leap second to be deleted
         ] {
             let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -643,28 +648,43 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let (n, peer) = server.recv_from(&mut buf).await.unwrap();
                 let (mut packet, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
-                let fields = header_template(leap, mode, to_ntp(SystemTime::now()).unwrap().0);
+                let now = SystemTime::now();
+                let at = |ms| to_ntp(now + Duration::from_millis(ms)).unwrap().0;
+                let fields = header_template(leap, mode, at(t2_ms));
                 packet.set_mode(fields.mode());
                 packet.set_stratum(1);
                 packet.set_leap(fields.leap());
                 packet.set_origin_timestamp(packet.transmit_timestamp());
                 packet.set_receive_timestamp(fields.receive_timestamp());
-                packet.set_transmit_timestamp(fields.receive_timestamp());
+                packet.set_transmit_timestamp(header_template(0, 4, at(t3_ms)).receive_timestamp());
                 let mut out = [0u8; 2048];
                 let mut cur = Cursor::new(&mut out[..]);
                 packet.serialize(&mut cur, &s2c, None).unwrap();
                 let len = cur.position() as usize;
+                // The round trip must outlast the 10 ms the server says it held the request,
+                // or the delay comes out negative.
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 server.send_to(&out[..len], peer).await.unwrap();
             };
             let (sample, ()) = tokio::join!(
                 one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(500)),
                 reply
             );
+            let case = format!("leap {leap} mode {mode} T2 +{t2_ms} ms T3 +{t3_ms} ms");
             if expected.is_empty() {
-                assert_eq!(sample.unwrap().stratum, 1, "control reply rejected");
+                let s = sample.unwrap_or_else(|e| panic!("{case}: rejected: {e}"));
+                // The server held the request for exactly T3 - T2 = 10 ms.
+                assert!((s.t3_rel - s.t2_rel - 0.010).abs() < 1e-6, "{case}");
+                // The server's clock is 100 s ahead; the round trip of a few tens of ms
+                // moves the offset by half of that at most.
+                assert!(
+                    (99.9..100.1).contains(&s.offset),
+                    "{case}: offset {}",
+                    s.offset
+                );
             } else {
-                let error = sample.err().expect("reply accepted");
-                assert!(error.contains(expected), "leap {leap} mode {mode}: {error}");
+                let error = sample.err().unwrap_or_else(|| panic!("{case}: accepted"));
+                assert!(error.contains(expected), "{case}: {error}");
             }
         }
     }

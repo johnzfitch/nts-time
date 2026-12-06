@@ -8,7 +8,7 @@ nts-time
 [![CI][ci-badge]][ci] [![Release][release-badge]][releases] [![License][license-badge]](#license)
 
 > [!NOTE]
-> Windows' built-in time service (W32Time) has no NTS support, and the well-known NTS clients (chrony, NTPsec, ntpd-rs, now Statime) don't run on Windows. nts-time fills that gap with one small `.exe` and a scheduled task. The `.exe` installs itself: no background service, no driver, no installer framework.
+> Windows' built-in time service (W32Time) has no NTS support, and the well-known NTS clients (chrony, NTPsec, and Statime, formerly ntpd-rs) don't run on Windows. nts-time fills that gap with one small `.exe` and a scheduled task. The `.exe` installs itself: no background service, no driver, no installer framework.
 
 ---
 
@@ -35,7 +35,7 @@ From a terminal instead, where it also prints the full per-server report:
 time.cloudflare.com          offset -0.004260 s  delay 0.003396 s  stratum 3  (4 of 4 samples ok)
 nts.netnod.se                offset -0.009442 s  delay 0.164931 s  stratum 1  (4 of 4 samples ok)
 ...
-agreeing: time.cloudflare.com, nts.netnod.se, ... -> 8 of 8 responding servers agree
+agreeing: time.cloudflare.com, nts.netnod.se, ... -> 9 of 9 responding servers agree
 dry run: would correct -0.004354 s
 ```
 
@@ -59,7 +59,7 @@ Or compare against the release's `SHA256SUMS.txt`:
 <details>
 <summary><b>Build from source instead</b></summary>
 
-Needs a Rust toolchain (MSVC target) from [rustup.rs](https://rustup.rs).
+Needs Rust 1.95 or later (MSVC target), from [rustup.rs](https://rustup.rs).
 
 ```powershell
 git clone https://github.com/johnzfitch/nts-time
@@ -82,7 +82,7 @@ Everything it touches is listed here, and uninstalling reverses all of it.
 
 | | Before | After |
 |:--|:--|:--|
-| Time source | W32Time, plain NTP to `time.windows.com` | `nts-time.exe` over NTS, 8 independent operators |
+| Time source | W32Time, plain NTP to `time.windows.com` | `nts-time.exe` over NTS, 9 independent operators |
 | W32Time `Parameters\Type` | `NTP` | `NoSync` |
 | W32Time Secure Time Seeding[^sts] (`Config\UtilizeSslTimeData`) | `1` | `0` |
 | Tasks `\Microsoft\Windows\Time Synchronization\*` | Ready | Disabled |
