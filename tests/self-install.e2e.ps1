@@ -317,6 +317,9 @@ try {
     & $Exe --apply --servers 192.0.2.1=unreachable --min-agree 1 | Out-Host
     $code = $LASTEXITCODE
     Assert-True ($code -eq 2) "a never-installed --apply exited $code, expected 2"
+    # Expected, and checked: not the script's own result (Actions ends a step with the last
+    # program's exit code).
+    $global:LASTEXITCODE = 0
     Assert-True (Test-Path -LiteralPath (Join-Path $dataDir 'clock.lock')) 'a never-installed --apply took no clock lock'
     $dirAcl = Get-Acl -LiteralPath $dataDir
     Assert-True $dirAcl.AreAccessRulesProtected 'the data folder a never-installed run created must not inherit'
