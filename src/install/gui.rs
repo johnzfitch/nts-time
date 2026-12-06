@@ -1217,7 +1217,7 @@ pub fn preview(which: &str) -> i32 {
                     sink.send(Event::End(mark, outcome.into()));
                 }
                 sink.send(Event::Say(
-                    "nts-time is uninstalled. Windows keeps the clock in sync again.".into(),
+                    "nts-time is uninstalled and Windows' time settings are back, but Windows Time did not start, so nothing keeps the clock in sync yet. Start the Windows Time service, or restart the PC.".into(),
                 ));
                 (Mark::Done, "nts-time is uninstalled".into())
             })),
