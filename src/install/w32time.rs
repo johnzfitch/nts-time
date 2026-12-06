@@ -639,7 +639,17 @@ pub fn restore(saved: Option<&Restore>) -> Result<String, String> {
 /// w32tm printed, for the install log; a nonzero exit is an error naming the command, its
 /// exit code and the first line it printed.
 pub fn restart_and_resync() -> Result<String, String> {
-    Service::open(true)?.start()?;
+    restart()?;
+    resync()
+}
+
+/// Starts W32Time (running already is fine).
+pub fn restart() -> Result<(), String> {
+    Service::open(true)?.start()
+}
+
+/// Makes a running W32Time pick up its settings and sync now; as `restart_and_resync`.
+pub fn resync() -> Result<String, String> {
     let mut transcript = vec![];
     for args in [&["/config", "/update"][..], &["/resync"][..]] {
         let (code, text) = super::os::capture_system_tool("w32tm.exe", args)?;
