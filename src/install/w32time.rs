@@ -582,12 +582,13 @@ pub fn may_take_over(
     Ok(())
 }
 
-/// Whether W32Time's sync is off (Type NoSync, as it goes by: see [`effective_type`]),
-/// which is the case exactly while nts-time is the time source. Readable by any account.
+/// Whether W32Time's own sync setting is off (Type NoSync), which nts-time sets while it
+/// is the time source. The service's own Type, not Group Policy's (see [`effective_type`]):
+/// the question is whether nts-time switched it off, and with a policy of NoSync an
+/// uninstall must still put back the user's own settings.
 pub fn sync_is_off() -> Result<bool, String> {
-    let (own, policy) = time_source()?;
-    Ok(effective_type(own.as_deref(), policy.as_deref())
-        .is_some_and(|k| k.eq_ignore_ascii_case("NoSync")))
+    let kind = Key::open(PARAMETERS, false)?.get_string("Type")?;
+    Ok(kind.is_some_and(|k| k.eq_ignore_ascii_case("NoSync")))
 }
 
 /// Writes a validated backup back, or Windows 11's defaults when there is none.
