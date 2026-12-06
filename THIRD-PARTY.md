@@ -24,12 +24,12 @@ The Windows release binary statically links these crates (from `cargo tree -e no
 | [`getrandom`](https://crates.io/crates/getrandom) | 0.2.17 | MIT OR Apache-2.0 |
 | [`inout`](https://crates.io/crates/inout) | 0.1.4 | MIT OR Apache-2.0 |
 | [`itoa`](https://crates.io/crates/itoa) | 1.0.19 | MIT OR Apache-2.0 |
+| [`libm`](https://crates.io/crates/libm) | 0.2.16 | MIT |
 | [`log`](https://crates.io/crates/log) | 0.4.35 | MIT OR Apache-2.0 |
 | [`md-5`](https://crates.io/crates/md-5) | 0.10.6 | MIT OR Apache-2.0 |
 | [`memchr`](https://crates.io/crates/memchr) | 2.8.3 | Unlicense OR MIT |
 | [`miniz_oxide`](https://crates.io/crates/miniz_oxide) | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | [`mio`](https://crates.io/crates/mio) | 1.2.4 | MIT |
-| [`ntp-proto`](https://crates.io/crates/ntp-proto) | 1.9.0 | Apache-2.0 OR MIT |
 | [`once_cell`](https://crates.io/crates/once_cell) | 1.21.4 | MIT OR Apache-2.0 |
 | [`pin-project-lite`](https://crates.io/crates/pin-project-lite) | 0.2.17 | Apache-2.0 OR MIT |
 | [`ppv-lite86`](https://crates.io/crates/ppv-lite86) | 0.2.21 | MIT OR Apache-2.0 |
@@ -40,13 +40,15 @@ The Windows release binary statically links these crates (from `cargo tree -e no
 | [`rand_core`](https://crates.io/crates/rand_core) | 0.6.4 | MIT OR Apache-2.0 |
 | [`rustls`](https://crates.io/crates/rustls) | 0.23.46 | Apache-2.0 OR ISC OR MIT |
 | [`rustls-pki-types`](https://crates.io/crates/rustls-pki-types) | 1.16.0 | MIT OR Apache-2.0 |
-| [`rustls-platform-verifier`](https://crates.io/crates/rustls-platform-verifier) | 0.5.3 | MIT OR Apache-2.0 |
+| [`rustls-platform-verifier`](https://crates.io/crates/rustls-platform-verifier) | 0.7.1 | MIT OR Apache-2.0 |
 | [`rustls-webpki`](https://crates.io/crates/rustls-webpki) | 0.103.17 | ISC |
 | [`serde`](https://crates.io/crates/serde) | 1.0.229 | MIT OR Apache-2.0 |
 | [`serde_core`](https://crates.io/crates/serde_core) | 1.0.229 | MIT OR Apache-2.0 |
 | [`serde_derive`](https://crates.io/crates/serde_derive) | 1.0.229 (proc-macro) | MIT OR Apache-2.0 |
 | [`serde_json`](https://crates.io/crates/serde_json) | 1.0.154 | MIT OR Apache-2.0 |
 | [`socket2`](https://crates.io/crates/socket2) | 0.6.5 | MIT OR Apache-2.0 |
+| [`statime-base`](https://crates.io/crates/statime-base) | 0.2.0 | Apache-2.0 OR MIT |
+| [`statime-ntp`](https://crates.io/crates/statime-ntp) | 0.1.0 | Apache-2.0 OR MIT |
 | [`subtle`](https://crates.io/crates/subtle) | 2.6.1 | BSD-3-Clause |
 | [`syn`](https://crates.io/crates/syn) | 2.0.119 | MIT OR Apache-2.0 |
 | [`syn`](https://crates.io/crates/syn) | 3.0.10 | MIT OR Apache-2.0 |

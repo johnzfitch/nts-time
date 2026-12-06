@@ -7,7 +7,8 @@
 //! when enough independent operators agree. Without `--apply` it only reports.
 //!
 //! Protocol code (NTS-KE, cookies, AEAD_AES_SIV_CMAC, packet parsing and
-//! response validation) comes from `ntp-proto`, the library behind ntpd-rs.
+//! response validation) comes from `statime-ntp`, the protocol library of Statime
+//! (formerly ntpd-rs).
 
 mod clock;
 mod clocklock;
@@ -15,8 +16,8 @@ mod install;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ntp_proto::{KeyExchangeClient, NtsClientConfig};
 use serde::Serialize;
+use statime_ntp::{KeyExchangeClient, NtsClientConfig};
 
 mod cli;
 mod nts;

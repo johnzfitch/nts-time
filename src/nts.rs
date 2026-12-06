@@ -4,11 +4,9 @@
 use std::io::Cursor;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ntp_proto::{
-    Cipher, KeyExchangeClient, NtpAssociationMode, NtpLeapIndicator, NtpPacket, NtpTimestamp,
-    NtpVersion, PollInterval,
-};
 use serde::Serialize;
+use statime_base::PollInterval;
+use statime_ntp::{Cipher, KeyExchangeClient, NtpPacket, NtpVersion};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tokio::time::timeout;
 
@@ -49,15 +47,20 @@ pub(crate) struct ServerResult {
     pub(crate) error: Option<String>,
 }
 
-pub(crate) fn to_ntp(t: SystemTime) -> Result<(NtpTimestamp, u128), String> {
+/// Era-less NTP timestamp (32.32 fixed point, as on the wire) and Unix nanoseconds.
+/// statime-ntp no longer exports its timestamp type, so the arithmetic is done here.
+pub(crate) fn to_ntp(t: SystemTime) -> Result<(u64, u128), String> {
     let d = t
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "clock before 1970")?;
-    let secs = (d.as_secs() + NTP_UNIX_OFFSET) as u32; // era wrap is handled by NtpTimestamp subtraction
-    Ok((
-        NtpTimestamp::from_seconds_nanos_since_ntp_era(secs, d.subsec_nanos()),
-        d.as_nanos(),
-    ))
+    let secs = (d.as_secs() + NTP_UNIX_OFFSET) as u32; // era wrap is handled by ntp_diff
+    let frac = (u64::from(d.subsec_nanos()) << 32) / 1_000_000_000;
+    Ok(((u64::from(secs) << 32) | frac, d.as_nanos()))
+}
+
+/// Signed `a - b` in seconds; wrapping subtraction picks the nearest era (RFC 5905).
+pub(crate) fn ntp_diff(a: u64, b: u64) -> f64 {
+    a.wrapping_sub(b) as i64 as f64 / 4_294_967_296.0
 }
 
 /// Runs every future concurrently on the current task and returns their outputs in the
@@ -254,7 +257,7 @@ pub(crate) async fn one_sample(
             last_rejection = Some("response does not match this request".into());
             continue;
         }
-        // An NTS NAK is the one reply ntp-proto accepts without an authenticator, and the
+        // An NTS NAK is the one reply statime-ntp accepts without an authenticator, and the
         // identifier and origin timestamp it echoes travel in clear in our request. Anyone who
         // can see the request can forge one, so it must not end the wait (RFC 8915, 5.7).
         if resp.is_kiss_ntsn() {
@@ -265,13 +268,15 @@ pub(crate) async fn one_sample(
         if resp.is_kiss() {
             return Err(format!("kiss-o'-death {:?}", resp.reference_id()));
         }
-        if resp.version() != NtpVersion::V4 || resp.mode() != NtpAssociationMode::Server {
+        // statime-ntp no longer exports its mode, leap or timestamp types, so those fields are
+        // read from the NTPv4 header bytes. The header is NTS associated data: deserialize()
+        // above has already authenticated it.
+        let raw = &rbuf[..n];
+        if resp.version() != NtpVersion::V4 || raw[0] & 0x07 != 4 {
             return Err("unexpected version or mode".into());
         }
-        if matches!(
-            resp.leap(),
-            NtpLeapIndicator::Unknown | NtpLeapIndicator::Unsynchronized
-        ) {
+        // Leap bits 3: the server is not synchronised (and has no way to say "unknown" in v4).
+        if raw[0] >> 6 == 3 {
             return Err("server reports itself unsynchronised".into());
         }
         let stratum = resp.stratum();
@@ -280,11 +285,11 @@ pub(crate) async fn one_sample(
         }
         let (t1n, t1_unix_ns) = to_ntp(t1)?;
         let (t4n, _) = to_ntp(t4)?;
-        let t2 = resp.receive_timestamp();
-        let t3 = resp.transmit_timestamp();
-        let t2_rel = (t2 - t1n).to_seconds();
-        let t3_rel = (t3 - t1n).to_seconds();
-        let t4_rel = (t4n - t1n).to_seconds();
+        let t2 = u64::from_be_bytes(raw[32..40].try_into().expect("8 bytes"));
+        let t3 = u64::from_be_bytes(raw[40..48].try_into().expect("8 bytes"));
+        let t2_rel = ntp_diff(t2, t1n);
+        let t3_rel = ntp_diff(t3, t1n);
+        let t4_rel = ntp_diff(t4n, t1n);
         let offset = (t2_rel + (t3_rel - t4_rel)) / 2.0;
         let delay = t4_rel - (t3_rel - t2_rel);
         let root_delay = resp.root_delay().to_seconds();
@@ -292,7 +297,7 @@ pub(crate) async fn one_sample(
         if !(0.0..=2.0).contains(&delay) || t3_rel < t2_rel {
             return Err(format!("implausible timestamps (delay {delay:.6} s)"));
         }
-        // ntp-proto 1.9.0 parses both root fields as unsigned, so a negative value cannot
+        // statime-ntp 0.1.0 parses both root fields as unsigned, so a negative value cannot
         // arrive off the wire today; the selector must still never see one.
         if root_delay < 0.0 || root_dispersion < 0.0 {
             return Err("negative root delay or dispersion".into());
@@ -333,6 +338,18 @@ pub(crate) fn datagram_error(e: &std::io::Error) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// statime-ntp hides the header field types, so tests take field values from a plain
+    /// NTPv4 header parsed by the library itself.
+    fn header_template(leap: u8, mode: u8, receive: u64) -> NtpPacket<'static> {
+        let mut b = [0u8; 48];
+        b[0] = (leap << 6) | (4 << 3) | mode;
+        b[32..40].copy_from_slice(&receive.to_be_bytes());
+        NtpPacket::deserialize(&b, &statime_ntp::NoCipher)
+            .unwrap()
+            .0
+            .into_owned()
+    }
+
     #[test]
     fn servers_are_queried_concurrently_and_reported_in_order() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -368,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_datagram_does_not_discard_later_authenticated_reply() {
-        let keys = ntp_proto::test_cookie();
+        let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -378,13 +395,13 @@ mod tests {
             let mut buf = [0u8; 2048];
             let (n, peer) = server.recv_from(&mut buf).await.unwrap();
             let (mut packet, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
-            packet.set_mode(NtpAssociationMode::Server);
+            let now = header_template(0, 4, to_ntp(SystemTime::now()).unwrap().0);
+            packet.set_mode(now.mode());
             packet.set_stratum(1);
-            packet.set_leap(NtpLeapIndicator::NoWarning);
+            packet.set_leap(now.leap());
             packet.set_origin_timestamp(packet.transmit_timestamp());
-            let now = to_ntp(SystemTime::now()).unwrap().0;
-            packet.set_receive_timestamp(now);
-            packet.set_transmit_timestamp(now);
+            packet.set_receive_timestamp(now.receive_timestamp());
+            packet.set_transmit_timestamp(now.receive_timestamp());
             let mut response_buf = [0u8; 2048];
             let mut response = Cursor::new(&mut response_buf[..]);
             packet.serialize(&mut response, &s2c, None).unwrap();
@@ -396,7 +413,7 @@ mod tests {
             tampered[1] = 2;
             server.send_to(&tampered, peer).await.unwrap();
             // Even a valid authenticator must echo this request's origin timestamp.
-            packet.set_origin_timestamp(NtpTimestamp::from_seconds_nanos_since_ntp_era(0, 0));
+            packet.set_origin_timestamp(header_template(0, 4, 0).receive_timestamp());
             packet.set_stratum(3);
             let mut wrong_origin_buf = [0u8; 2048];
             let mut wrong_origin = Cursor::new(&mut wrong_origin_buf[..]);
@@ -423,13 +440,13 @@ mod tests {
         s2c: &Option<&dyn Cipher>,
     ) -> Vec<u8> {
         let (mut packet, _) = NtpPacket::deserialize(request, c2s).unwrap();
-        packet.set_mode(NtpAssociationMode::Server);
+        let now = header_template(0, 4, to_ntp(SystemTime::now()).unwrap().0);
+        packet.set_mode(now.mode());
         packet.set_stratum(1);
-        packet.set_leap(NtpLeapIndicator::NoWarning);
+        packet.set_leap(now.leap());
         packet.set_origin_timestamp(packet.transmit_timestamp());
-        let now = to_ntp(SystemTime::now()).unwrap().0;
-        packet.set_receive_timestamp(now);
-        packet.set_transmit_timestamp(now);
+        packet.set_receive_timestamp(now.receive_timestamp());
+        packet.set_transmit_timestamp(now.receive_timestamp());
         let mut buf = [0u8; 2048];
         let mut cur = Cursor::new(&mut buf[..]);
         packet.serialize(&mut cur, s2c, None).unwrap();
@@ -439,7 +456,7 @@ mod tests {
 
     #[tokio::test]
     async fn forged_nts_nak_does_not_discard_later_authenticated_reply() {
-        let keys = ntp_proto::test_cookie();
+        let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -471,7 +488,7 @@ mod tests {
 
     #[tokio::test]
     async fn forged_nts_nak_alone_is_reported_when_no_reply_follows() {
-        let keys = ntp_proto::test_cookie();
+        let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -500,7 +517,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_authenticated_kiss_ends_the_wait() {
-        let keys = ntp_proto::test_cookie();
+        let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
         // Serializes a stratum-0 reply carrying kiss code DENY, with or without the NTS keys.
@@ -509,14 +526,14 @@ mod tests {
             let unkeyed: Option<&dyn Cipher> = None;
             let (mut packet, cipher) = if authenticated {
                 let mut packet = request;
-                packet.set_mode(NtpAssociationMode::Server);
+                packet.set_mode(header_template(0, 4, 0).mode());
                 packet.set_stratum(0);
                 packet.set_origin_timestamp(packet.transmit_timestamp());
                 (packet, &s2c)
             } else {
                 (NtpPacket::nts_nak_response(request), &unkeyed)
             };
-            packet.set_reference_id(ntp_proto::ReferenceId::KISS_DENY);
+            packet.set_reference_id(statime_ntp::ReferenceId::KISS_DENY);
             let mut buf = [0u8; 2048];
             let mut cur = Cursor::new(&mut buf[..]);
             packet.serialize(&mut cur, cipher, None).unwrap();
@@ -551,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn icmp_port_unreachable_does_not_end_the_wait_early() {
-        let keys = ntp_proto::test_cookie();
+        let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
         // A port nothing listens on: Windows turns the ICMP port-unreachable into
@@ -570,19 +587,67 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
     }
 
+    /// The mode and leap checks read the header bytes themselves since the move to
+    /// statime-ntp, so both are tested here: an authenticated, otherwise genuine reply with a
+    /// wrong mode or leap bits 3 must not become a sample.
+    #[tokio::test]
+    async fn authenticated_reply_with_wrong_mode_or_unsynchronised_leap_is_rejected() {
+        let keys = statime_ntp::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        // (leap, mode, what one_sample must report)
+        for (leap, mode, expected) in [
+            (0, 3, "version or mode"), // client mode, echoed back
+            (0, 5, "version or mode"), // broadcast
+            (3, 4, "unsynchronised"),  // leap bits 3
+            (0, 4, ""),                // control: the same reply, correct fields
+        ] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.connect(server.local_addr().unwrap()).await.unwrap();
+            let reply = async {
+                let mut buf = [0u8; 2048];
+                let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+                let (mut packet, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+                let fields = header_template(leap, mode, to_ntp(SystemTime::now()).unwrap().0);
+                packet.set_mode(fields.mode());
+                packet.set_stratum(1);
+                packet.set_leap(fields.leap());
+                packet.set_origin_timestamp(packet.transmit_timestamp());
+                packet.set_receive_timestamp(fields.receive_timestamp());
+                packet.set_transmit_timestamp(fields.receive_timestamp());
+                let mut out = [0u8; 2048];
+                let mut cur = Cursor::new(&mut out[..]);
+                packet.serialize(&mut cur, &s2c, None).unwrap();
+                let len = cur.position() as usize;
+                server.send_to(&out[..len], peer).await.unwrap();
+            };
+            let (sample, ()) = tokio::join!(
+                one_sample(&client, &[0; 32], &c2s, &s2c, Duration::from_millis(500)),
+                reply
+            );
+            if expected.is_empty() {
+                assert_eq!(sample.unwrap().stratum, 1, "control reply rejected");
+            } else {
+                let error = sample.err().expect("reply accepted");
+                assert!(error.contains(expected), "leap {leap} mode {mode}: {error}");
+            }
+        }
+    }
+
     #[test]
     fn ntp_conversion_handles_era_wrap_and_rejects_pre_epoch_time() {
         assert!(to_ntp(UNIX_EPOCH - Duration::from_secs(1)).is_err());
         let wrap = UNIX_EPOCH + Duration::from_secs((1u64 << 32) - NTP_UNIX_OFFSET);
         let (before, _) = to_ntp(wrap - Duration::from_secs(1)).unwrap();
         let (after, _) = to_ntp(wrap + Duration::from_secs(1)).unwrap();
-        // ntp-proto's fixed-point conversion is accurate to one NTP fractional unit.
-        assert!(((after - before).to_seconds() - 2.0).abs() < 1e-9);
+        // The fixed-point conversion is accurate to one NTP fractional unit.
+        assert!((ntp_diff(after, before) - 2.0).abs() < 1e-9);
     }
 
     #[tokio::test]
     async fn invalid_traffic_cannot_extend_the_response_deadline() {
-        let keys = ntp_proto::test_cookie();
+        let keys = statime_ntp::test_cookie();
         let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();

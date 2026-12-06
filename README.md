@@ -8,7 +8,7 @@ nts-time
 [![CI][ci-badge]][ci] [![Release][release-badge]][releases] [![License][license-badge]](#license)
 
 > [!NOTE]
-> Windows' built-in time service (W32Time) has no NTS support, and the well-known NTS clients (chrony, NTPsec, ntpd-rs) don't run on Windows. nts-time fills that gap with one small `.exe` and a scheduled task. The `.exe` installs itself: no background service, no driver, no installer framework.
+> Windows' built-in time service (W32Time) has no NTS support, and the well-known NTS clients (chrony, NTPsec, ntpd-rs, now Statime) don't run on Windows. nts-time fills that gap with one small `.exe` and a scheduled task. The `.exe` installs itself: no background service, no driver, no installer framework.
 
 ---
 
@@ -130,7 +130,7 @@ sequenceDiagram
     Note over T: keep lowest-delay sample per server, intersect all servers, step or slew
 ```
 
-Each run is one shot: it queries every server, decides, corrects, and exits. The protocol work (NTS-KE, cookies, `AEAD_AES_SIV_CMAC`, packet parsing and response validation) comes from [`ntp-proto`][ntp-proto], the library behind [ntpd-rs][ntpd-rs]. It's pinned to an exact version because its API is internal. The application code in [`src/`](src) handles server selection, clock control and logging.
+Each run is one shot: it queries every server, decides, corrects, and exits. The protocol work (NTS-KE, cookies, `AEAD_AES_SIV_CMAC`, packet parsing and response validation) comes from [`statime-ntp`][statime-ntp], the protocol library of [Statime][statime] (formerly ntpd-rs). It's pinned to an exact version because its API is internal. The application code in [`src/`](src) handles server selection, clock control and logging.
 
 ### The rules it won't bend
 
@@ -282,7 +282,7 @@ Limitations
 - **Windows 10/11, x64.** Developed and tested on Windows&nbsp;11 build 26200. Other builds should work, since the APIs exist from Windows&nbsp;10, but haven't been tried. Reports are welcome.
 - **Client only.** It doesn't serve time to other machines.
 - **Delay attacks are bounded, not prevented.** NTS authenticates what a server said, not how long the packet took. Someone on the network path can hold packets back and shift a measurement by up to half the round-trip delay. Replies that took over 2&nbsp;s are discarded, so the shift is under 1&nbsp;s, and it doesn't accumulate from one run to the next.
-- Built on [`ntp-proto`][ntp-proto]'s internal API, pinned to `=1.9.0`. Upgrading means re-checking that API.
+- Built on [`statime-ntp`][statime-ntp]'s internal API, pinned to `=0.1.0` (with `statime-base` `=0.2.0`). That release comes from a Statime workspace still versioned `2.0.0-alpha`; upgrading means re-checking that API.
 
 License
 -------
@@ -297,7 +297,7 @@ Free for anyone to use, modify and redistribute, under either of [MIT](LICENSE-M
 [release-badge]: https://img.shields.io/github/v/release/johnzfitch/nts-time?label=release
 [license-badge]: https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue
 [rfc8915]: https://www.rfc-editor.org/rfc/rfc8915
-[ntpd-rs]: https://github.com/pendulum-project/ntpd-rs
-[ntp-proto]: https://crates.io/crates/ntp-proto
+[statime]: https://github.com/trifectatechfoundation/statime
+[statime-ntp]: https://crates.io/crates/statime-ntp
 [sts]: https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/windows-time-service-tools-and-settings
 [precise]: https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-setsystemtimeadjustmentprecise

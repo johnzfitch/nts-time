@@ -16,8 +16,10 @@ publish = false
 fault-injection = []
 
 [dependencies]
-# ntpd-rs protocol crate. Its API is internal and unstable, so the version is pinned exactly.
-ntp-proto = { version = "=1.9.0", features = ["__internal-api", "__internal-test"] }
+# Statime (formerly ntpd-rs) protocol crate. Its API is internal and unstable, so the version is pinned exactly.
+statime-ntp = { version = "=0.1.0", features = ["__internal-api", "__internal-test"] }
+# PollInterval lives here since the rename; must be the same version statime-ntp uses.
+statime-base = "=0.2.0"
 # __internal-test only adds accessors (SourceNtsData::get_cookie/get_keys) and test helpers; no behaviour change.
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
@@ -63,4 +65,4 @@ codegen-units = 1
 
 [dev-dependencies]
 # Exposes deterministic key fixtures for local authenticated-packet regression tests only.
-ntp-proto = { version = "=1.9.0", features = ["__internal-fuzz"] }
+statime-ntp = { version = "=0.1.0", features = ["__internal-fuzz"] }
