@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use gui::Mark;
 use remove::uninstall;
 use setup::install;
-use text::{ago, corrected, describe_run, last_run, servers_summary};
+use text::{age, ago, corrected, describe_run, last_run, servers_summary};
 
 /// Passed to the elevated copy by the copy that asked for approval: show the window, not
 /// console text. Not for people to type.
@@ -37,6 +37,9 @@ pub const WINDOW_FLAG: &str = "--window";
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time";
 /// Windows 10 calls the list "Apps & features" and Windows 11 "Installed apps"; both are
 /// under Settings > Apps.
+/// Beside the Settings > Apps entry, where a standard account can read it (the task it
+/// describes cannot be): minutes between scheduled runs. Before 0.3.1 it was not saved.
+const INTERVAL_VALUE: &str = "IntervalMinutes";
 const UNINSTALL_HINT: &str =
     "To uninstall: find nts-time in Settings > Apps, then choose Uninstall.";
 const REPOSITORY: &str = "https://github.com/johnzfitch/nts-time";
@@ -69,6 +72,8 @@ impl Paths {
 pub struct InstallOptions {
     pub servers: Option<String>,
     pub interval_minutes: u32,
+    /// Take over from Windows domain time (see `w32time::may_take_over`).
+    pub replace_domain_time: bool,
 }
 
 /// Arguments after `install`.
@@ -76,12 +81,14 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions, String> {
     let mut opts = InstallOptions {
         servers: None,
         interval_minutes: 15,
+        replace_domain_time: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("missing value for {a}"));
         match a.as_str() {
             "--servers" => opts.servers = Some(val()?.clone()),
+            "--replace-domain-time" => opts.replace_domain_time = true,
             "--interval" => {
                 opts.interval_minutes = val()?
                     .parse()
@@ -242,6 +249,7 @@ pub fn interactive() -> i32 {
             return in_window(Some(InstallOptions {
                 servers: None,
                 interval_minutes: 15,
+                replace_domain_time: false,
             }));
         }
         return match os::relaunch_elevated(&["install".into(), WINDOW_FLAG.into()], false) {
@@ -258,19 +266,26 @@ pub fn interactive() -> i32 {
     let installed_version = entry
         .as_ref()
         .and_then(|k| k.get_string("DisplayVersion").ok().flatten());
+    let interval = entry
+        .as_ref()
+        .and_then(|k| k.get_dword(INTERVAL_VALUE).ok().flatten())
+        .filter(|m| (1..=1440).contains(m))
+        .unwrap_or(15);
+    let last = paths.as_ref().and_then(|p| last_run(&p.log));
+    let health = Health::of(last.as_ref(), interval);
     let mut rows = vec![];
-    match paths.as_ref().and_then(|p| last_run(&p.log)) {
+    match &last {
         Some(run) => {
             rows.push(gui::Row {
-                image: if corrected(&run) {
+                image: if health == Health::Keeping {
                     gui::IMG_STATUS_SUCCESS
                 } else {
                     gui::IMG_STATUS_WARNING
                 },
                 label: "Last sync".into(),
-                value: format!("{}: {}", ago(&run), describe_run(&run)),
+                value: format!("{}: {}", ago(run), describe_run(run)),
             });
-            if let Some(servers) = servers_summary(&run) {
+            if let Some(servers) = servers_summary(run) {
                 rows.push(gui::Row {
                     image: gui::IMG_NTS_SERVERS,
                     label: "Time servers".into(),
@@ -281,7 +296,7 @@ pub fn interactive() -> i32 {
         None => rows.push(gui::Row {
             image: gui::IMG_STATUS_INFO,
             label: "Last sync".into(),
-            value: "none recorded yet; the first runs within 15 minutes".into(),
+            value: format!("none recorded yet; the first runs within {interval} minutes"),
         }),
     }
     rows.push(gui::Row {
@@ -303,14 +318,63 @@ pub fn interactive() -> i32 {
     actions.push(gui::Action::Uninstall);
     gui::run(
         gui::Page::Status {
-            title: "nts-time is keeping this PC's clock accurate".into(),
-            subtitle: "It checks the time with authenticated time servers (NTS) at startup and on a schedule. It can also be uninstalled from Settings > Apps.".into(),
+            title: health.headline().into(),
+            subtitle: format!(
+                "It checks the time with authenticated time servers (NTS) at startup and every {interval} minutes.{} It can also be uninstalled from Settings > Apps.",
+                if health == Health::Overdue {
+                    " It has not run for longer than that: this PC may have been off or asleep, or the scheduled task is not running."
+                } else {
+                    ""
+                }
+            ),
             rows,
             actions,
         },
-        paths.map(|p| p.install_log),
+        // The run log the rows come from, its archives and the setup log: runs.jsonl alone
+        // is tens of megabytes of JSON by the end of a month, too much for Notepad.
+        paths.map(|p| p.data_dir),
         None,
     )
+}
+
+/// What the status window's headline says, from the last run in the log. Only what that run
+/// shows: a run too long ago, or one that did not correct the clock, does not make it say
+/// the clock is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    /// No run recorded yet.
+    Waiting,
+    /// The last run is older than two intervals (and five minutes for a slow run), or when it
+    /// ran is unknown.
+    Overdue,
+    /// The last run left the clock as it was: no agreement, too far off, or a failure.
+    NotCorrected,
+    Keeping,
+}
+
+impl Health {
+    fn of(last: Option<&serde_json::Value>, interval_minutes: u32) -> Health {
+        let Some(run) = last else {
+            return Health::Waiting;
+        };
+        let due = f64::from(2 * interval_minutes * 60 + 300);
+        if age(run).is_none_or(|a| a > due) {
+            Health::Overdue
+        } else if !corrected(run) {
+            Health::NotCorrected
+        } else {
+            Health::Keeping
+        }
+    }
+
+    fn headline(self) -> &'static str {
+        match self {
+            Health::Waiting => "nts-time is installed; its first check has not run yet",
+            Health::Overdue => "nts-time has not checked the clock recently",
+            Health::NotCorrected => "nts-time's last check did not correct the clock",
+            Health::Keeping => "nts-time is keeping this PC's clock in step with the time servers",
+        }
+    }
 }
 
 /// Test builds only (`cargo build --features fault-injection`): fails the step named in
@@ -328,6 +392,41 @@ pub fn fail_point(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_headline_says_only_what_the_last_run_shows() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let run = |ago: f64, corrected: bool| {
+            serde_json::json!({
+                "started_unix": now - ago,
+                "action_detail": if corrected { serde_json::json!({"kind": "slew"}) } else { serde_json::Value::Null },
+            })
+        };
+        assert_eq!(Health::of(None, 15), Health::Waiting);
+        assert_eq!(Health::of(Some(&run(600.0, true)), 15), Health::Keeping);
+        assert_eq!(
+            Health::of(Some(&run(600.0, false)), 15),
+            Health::NotCorrected
+        );
+        // Two intervals and five minutes: a run missed, then one slow to finish.
+        assert_eq!(Health::of(Some(&run(2_000.0, true)), 15), Health::Keeping);
+        assert_eq!(Health::of(Some(&run(2_200.0, true)), 15), Health::Overdue);
+        assert_eq!(Health::of(Some(&run(2_200.0, true)), 60), Health::Keeping);
+        // Overdue says more than "did not correct": the next run may already have fixed it.
+        assert_eq!(Health::of(Some(&run(86_400.0, false)), 15), Health::Overdue);
+        // When it ran is unknown: not "keeping".
+        assert_eq!(Health::of(Some(&run(-3_600.0, true)), 15), Health::Overdue);
+        assert_eq!(
+            Health::of(
+                Some(&serde_json::json!({"action_detail": {"kind": "slew"}})),
+                15
+            ),
+            Health::Overdue
+        );
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

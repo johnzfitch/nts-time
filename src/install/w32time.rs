@@ -60,6 +60,26 @@ impl Key {
         Ok(Key(key))
     }
 
+    /// For reading a key that may not be there: `None` when it is not.
+    pub fn open_if_present(path: &str) -> Result<Option<Key>, String> {
+        let mut key: HKEY = std::ptr::null_mut();
+        let name = wide(path);
+        let code = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                name.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                &mut key,
+            )
+        };
+        match code {
+            0 => Ok(Some(Key(key))),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            _ => Err(reg_error("open", path, code)),
+        }
+    }
+
     pub fn create(path: &str) -> Result<Key, String> {
         let mut key: HKEY = std::ptr::null_mut();
         let name = wide(path);
@@ -504,6 +524,51 @@ pub fn disable_windows_sync() -> Result<(), String> {
     Service::open(true)?.stop()
 }
 
+/// Where Group Policy's "Configure Windows NTP Client" puts the time source (W32Time.admx).
+/// W32Time takes these over the service's own Parameters.
+pub const POLICY_PARAMETERS: &str = r"SOFTWARE\Policies\Microsoft\W32Time\Parameters";
+
+/// What sets this PC's clock now: the service's own Type, and the Type Group Policy sets
+/// over it, if any. Readable by any account.
+pub fn time_source() -> Result<(Option<String>, Option<String>), String> {
+    let own = Key::open(PARAMETERS, false)?.get_string("Type")?;
+    let policy = match Key::open_if_present(POLICY_PARAMETERS)? {
+        Some(k) => k.get_string("Type")?,
+        None => None,
+    };
+    Ok((own, policy))
+}
+
+/// Whether nts-time may take over the clock from what sets it now (see [`time_source`]).
+/// Refused when Group Policy sets a source: W32Time would go on syncing by it, and two
+/// programs would set the clock. Refused when the PC follows its Windows domain (NT5DS, or
+/// AllSync, which includes it) unless the user says to replace that: sign-in to the domain
+/// depends on the domain's time, and someone else may be in charge of it. Not asked again
+/// once nts-time keeps the clock (Type NoSync): an update or repair goes ahead.
+pub fn may_take_over(
+    own: Option<&str>,
+    policy: Option<&str>,
+    replace_domain_time: bool,
+) -> Result<(), String> {
+    let is = |t: Option<&str>, kinds: &[&str]| {
+        t.is_some_and(|t| kinds.iter().any(|k| k.eq_ignore_ascii_case(t)))
+    };
+    if let Some(p) = policy
+        && !is(Some(p), &["NoSync"])
+    {
+        return Err(format!(
+            "Group Policy sets this PC's time source (Windows Time type {p}), so Windows would go on setting the clock alongside nts-time. Whoever manages this PC can change that policy; nothing was changed"
+        ));
+    }
+    if is(own, &["NT5DS", "AllSync"]) && !replace_domain_time {
+        return Err(format!(
+            "this PC takes its time from its Windows domain (type {}), which domain sign-in relies on. To replace it with nts-time anyway, run \"nts-time install --replace-domain-time\" from an administrator prompt; nothing was changed",
+            own.unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether W32Time's sync is off (Type NoSync), which is the case exactly while nts-time is
 /// the time source. Readable by any account.
 pub fn sync_is_off() -> Result<bool, String> {
@@ -585,6 +650,27 @@ mod tests {
     fn rejected(json: &str, needle: &str) {
         let e = validate(json).expect_err(json);
         assert!(e.contains(needle), "{json}: {e}");
+    }
+
+    #[test]
+    fn a_clock_someone_else_manages_is_not_taken_over() {
+        // Plain NTP (a home PC), or nts-time already keeping it: go ahead.
+        assert!(may_take_over(Some("NTP"), None, false).is_ok());
+        assert!(may_take_over(Some("NoSync"), None, false).is_ok());
+        assert!(may_take_over(None, None, false).is_ok());
+        // Group Policy sets a source: W32Time would keep setting the clock. No override.
+        for policy in ["NT5DS", "NTP", "AllSync", "nt5ds"] {
+            let e = may_take_over(Some("NTP"), Some(policy), true).unwrap_err();
+            assert!(e.contains("Group Policy"), "{e}");
+        }
+        // A policy that turns sync off is no rival.
+        assert!(may_take_over(Some("NTP"), Some("NoSync"), false).is_ok());
+        // Domain time: only when asked for, and not asked again once nts-time keeps it.
+        for own in ["NT5DS", "AllSync", "nt5ds"] {
+            let e = may_take_over(Some(own), None, false).unwrap_err();
+            assert!(e.contains("--replace-domain-time"), "{e}");
+            assert!(may_take_over(Some(own), None, true).is_ok());
+        }
     }
 
     #[test]

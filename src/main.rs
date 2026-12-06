@@ -10,6 +10,7 @@
 //! response validation) comes from `ntp-proto`, the library behind ntpd-rs.
 
 mod clock;
+mod clocklock;
 mod install;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +73,17 @@ fn main() {
         return;
     }
     if args.as_slice() == ["--slew-test"] {
+        let _lock = match clocklock::acquire_installed(clocklock::WAIT) {
+            Ok(clocklock::Acquired::Busy) => {
+                eprintln!("error: {BUSY}; try again when it has finished");
+                std::process::exit(EXIT_BUSY);
+            }
+            Ok(held) => held,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        };
         match clock::slew_test(10.0, 500.0) {
             Ok(t) => {
                 println!(
@@ -140,6 +152,18 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         .map_err(|_| "system clock before 1970; set the approximate date first")?
         .as_secs_f64();
 
+    // Held until the run is logged: from before `prepare`, which would cancel another run's
+    // slew, through the measurement, which another run's slew would spoil, to the log line,
+    // which two runs must not append and rotate at once.
+    let _lock = if cfg.apply {
+        match clocklock::acquire_installed(clocklock::WAIT)? {
+            clocklock::Acquired::Busy => return Ok(skipped(cfg, started)),
+            held => Some(held),
+        }
+    } else {
+        None
+    };
+
     if cfg.apply {
         // Undo any slew a previous run left behind if it was killed mid-correction.
         clock::prepare()?;
@@ -198,13 +222,48 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         log_rotation,
     };
 
-    let line = serde_json::to_string(&run).expect("serialize run");
-    if let Some(path) = &cfg.log
-        && let Err(e) = runlog::append(Path::new(path), &line)
-    {
-        eprintln!("warning: {e}");
-    }
+    let code = log_run(cfg, &run, code);
     Ok((run, code))
+}
+
+/// Appends the run's line to `--log`. A run whose line is lost ends with its own exit code,
+/// even when it otherwise went well, so Task Scheduler shows the task as failing: nobody
+/// sees a SYSTEM task's console.
+fn log_run(cfg: &Config, run: &Run, code: i32) -> i32 {
+    let line = serde_json::to_string(run).expect("serialize run");
+    match &cfg.log {
+        Some(path) => match runlog::append(Path::new(path), &line) {
+            Ok(()) => code,
+            Err(e) => {
+                eprintln!("warning: {e}");
+                if code == 0 { EXIT_NOT_LOGGED } else { code }
+            }
+        },
+        None => code,
+    }
+}
+
+const BUSY: &str = "another nts-time run is changing the clock";
+/// Another run held the clock for all of `clocklock::WAIT`: this one did nothing.
+pub(crate) const EXIT_BUSY: i32 = 4;
+/// The run went well but its line could not be added to `--log`.
+pub(crate) const EXIT_NOT_LOGGED: i32 = 5;
+
+/// The record of a run that did not start because another held the clock.
+fn skipped(cfg: &Config, started: f64) -> (Run, i32) {
+    let run = Run {
+        version: env!("CARGO_PKG_VERSION"),
+        started_unix: started,
+        apply: cfg.apply,
+        servers: vec![],
+        selection: select(&[], cfg.min_agree),
+        action: format!("skipped: {BUSY}"),
+        action_detail: None,
+        log_rotation: None,
+    };
+    eprintln!("warning: {BUSY}; this run was skipped");
+    let code = log_run(cfg, &run, EXIT_BUSY);
+    (run, code)
 }
 
 /// The technical report: one line per server, the selection, the action.

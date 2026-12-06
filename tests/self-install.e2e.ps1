@@ -71,6 +71,8 @@ function Assert-Installed([int]$Interval) {
     $apps = Get-ItemProperty $appsKey
     Assert-True ($apps.UninstallString -eq "`"$installed`" uninstall") "UninstallString: $($apps.UninstallString)"
     Assert-True ($apps.DisplayName -eq 'nts-time' -and $apps.NoModify -eq 1) 'Apps entry fields'
+    # The status window reads the interval here, since it cannot read the SYSTEM task.
+    Assert-True ((Get-RegistryValue $appsKey IntervalMinutes) -eq $Interval) "IntervalMinutes is $(Get-RegistryValue $appsKey IntervalMinutes)"
     # Uninstall can need a prompt and waits for Enter, so no unattended form is advertised.
     Assert-True ($null -eq (Get-RegistryValue $appsKey QuietUninstallString)) 'QuietUninstallString must not be set'
     foreach ($dir in @($binDir, $dataDir)) {
@@ -170,6 +172,40 @@ if ($FaultExe) {
     if ($prior) { $script:lastStarted = [double]$prior.started_unix }
 }
 
+# P. Someone else is in charge of the clock: setup refuses before it changes anything.
+function Invoke-Refused([string]$Step, [string]$Expect, [string[]]$Arguments) {
+    $out = & $Exe install @Arguments | Out-String
+    $code = $LASTEXITCODE
+    Write-Output $out
+    Assert-True ($code -eq 1) "${Step}: install exited $code, expected 1"
+    Assert-True ($out -match $Expect) "${Step}: install did not say why it stopped"
+    Assert-True ($null -eq (Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync' -ErrorAction SilentlyContinue)) "${Step}: a task was registered"
+    Assert-True (-not (Test-Path $appsKey)) "${Step}: a Settings > Apps entry was written"
+}
+#    P1. Group Policy sets a time source, which W32Time would go on following: refused, even
+#        when told to replace domain time.
+$policyRoot = 'HKLM:\SOFTWARE\Policies\Microsoft\W32Time'
+$policyKey = Join-Path $policyRoot 'Parameters'
+Assert-True ($null -eq (Get-RegistryValue $policyKey Type)) 'the runner already has a W32Time policy'
+$hadPolicyRoot = Test-Path $policyRoot
+New-Item -Force $policyKey | Out-Null
+New-ItemProperty $policyKey -Name Type -Value NTP -PropertyType String -Force | Out-Null
+try {
+    Invoke-Refused 'Group Policy' 'Group Policy sets this PC' @('--replace-domain-time')
+} finally {
+    if ($hadPolicyRoot) { Remove-ItemProperty $policyKey -Name Type } else { Remove-Item $policyRoot -Recurse -Force }
+}
+Assert-W32TimeIs $original 'Group Policy refusal'
+#    P2. The PC follows its domain: refused unless --replace-domain-time.
+Set-ItemProperty $w32Param -Name Type -Value NT5DS
+try {
+    Invoke-Refused 'domain time' 'replace-domain-time' @()
+    Assert-True ((Get-RegistryValue $w32Param Type) -eq 'NT5DS') 'domain time refusal changed W32Time'
+} finally {
+    Set-ItemProperty $w32Param -Name Type -Value $original.Type
+}
+Assert-W32TimeIs $original 'domain time refusal'
+
 # 0. A log left from last month: the first scheduled run closes it off into a zip beside it
 #    and starts a new one, and setup still finds that run's result.
 $lastMonth = [DateTimeOffset]::UtcNow.AddDays(-40)
@@ -203,6 +239,27 @@ $info = Get-ScheduledTaskInfo -TaskPath '\nts-time\' -TaskName 'Sync'
 Assert-True ($info.LastTaskResult -in @(0, 2, 3)) "first scheduled run returned $($info.LastTaskResult)"
 if ($info.LastTaskResult -ne 0) { Write-Output "::warning::first scheduled run returned $($info.LastTaskResult) (servers disagreed or offset too large)" }
 $backupHash = (Get-FileHash -LiteralPath $backup).Hash
+
+# 1b. Another run holding the clock: a manual --apply waits for it, gives up after a minute,
+#     changes nothing and says so, in its exit code and in the log.
+$lockFile = Join-Path $dataDir 'clock.lock'
+$held = [IO.File]::Open($lockFile, 'OpenOrCreate', 'Read', 'None')
+try {
+    & $installed --apply --log $runs | Out-Host
+    $code = $LASTEXITCODE
+} finally {
+    $held.Dispose()
+}
+Assert-True ($code -eq 4) "a run that found the clock held exited $code, expected 4"
+$skipped = Get-LastRun
+Assert-True ($skipped.action -like 'skipped: another nts-time run*') "the skipped run logged: $($skipped.action)"
+Assert-True ([double]$skipped.started_unix -gt $script:lastStarted) 'the skipped run wrote no log line'
+$script:lastStarted = [double]$skipped.started_unix
+# Created by the task, for SYSTEM and Administrators only.
+$lockAcl = Get-Acl -LiteralPath $lockFile
+Assert-True $lockAcl.AreAccessRulesProtected 'clock.lock must not inherit'
+$who = @($lockAcl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "clock.lock grants $($who -join ',')"
 
 # 2. Reinstall over it: same result, and the original backup is kept.
 & $Exe install

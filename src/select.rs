@@ -14,6 +14,10 @@ pub(crate) struct Selection {
     pub(crate) truechimers: Vec<String>,
     pub(crate) groups_agreeing: usize,
     pub(crate) offset: Option<f64>,
+    /// Where the agreeing servers' intervals overlap, as [low, high] corrections in seconds:
+    /// the true offset lies in it. Only when they agree; runs before 0.3.1 do not have it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) interval: Option<[f64; 2]>,
     pub(crate) reason: String,
 }
 
@@ -113,6 +117,7 @@ pub(crate) fn select(results: &[ServerResult], min_agree: usize) -> Selection {
     Selection {
         truechimers: chimers.iter().map(|c| c.host.to_string()).collect(),
         groups_agreeing: groups.len(),
+        interval: offset.map(|_| [low, high]),
         offset,
         reason: if ok {
             format!("{} of {responded} responding servers agree", chimers.len())

@@ -17,7 +17,8 @@ use super::text::{
     utc_task_boundary, utc_timestamp,
 };
 use super::{
-    InstallOptions, Paths, REPOSITORY, UNINSTALL_HINT, UNINSTALL_KEY, fail_point, os, task, w32time,
+    INTERVAL_VALUE, InstallOptions, Paths, REPOSITORY, UNINSTALL_HINT, UNINSTALL_KEY, fail_point,
+    os, task, w32time,
 };
 
 pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Result<(), String> {
@@ -34,7 +35,9 @@ pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Resul
     println!();
     match &result {
         Ok(()) => {
-            log.say("nts-time is installed and will keep this PC's clock accurate.");
+            log.say(
+                "nts-time is installed and keeps this PC's clock in step with the time servers.",
+            );
             log.say(UNINSTALL_HINT);
         }
         Err(e) => {
@@ -60,6 +63,17 @@ pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), 
     }
     let cfg = crate::parse_args(dry_args.clone())?;
 
+    // Before anything else, the folders and the network included: a clock someone else is in
+    // charge of is left alone.
+    let (own, policy) = w32time::time_source()?;
+    if let Err(e) =
+        w32time::may_take_over(own.as_deref(), policy.as_deref(), opts.replace_domain_time)
+    {
+        log.begin("Checking what sets this PC's clock");
+        log.fail("someone else manages it");
+        return Err(e);
+    }
+
     // Validate existing contents before changing parent ACLs: propagation must not hide
     // previously writable files (or writable handles opened before installation). Every
     // existing file is checked, not just the ones written below: a planted DLL beside the
@@ -76,6 +90,11 @@ pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), 
         "nts-time {} install from {}",
         env!("CARGO_PKG_VERSION"),
         source.display()
+    ));
+    log.detail(&format!(
+        "W32Time Type={} (Group Policy: {})",
+        own.as_deref().unwrap_or("(none)"),
+        policy.as_deref().unwrap_or("none")
     ));
     install_steps(opts, &p, &checker, &source, &cfg, log)
 }
@@ -276,6 +295,8 @@ pub(super) fn register_task(opts: &InstallOptions, p: &Paths, log: &mut Log) -> 
         task::NAME,
         opts.interval_minutes
     ));
+    // For the status window, which cannot read the task: it says a run is overdue by it.
+    w32time::Key::open(UNINSTALL_KEY, true)?.set_dword(INTERVAL_VALUE, opts.interval_minutes)?;
     log.end("done");
     Ok(())
 }
@@ -325,7 +346,7 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
             log.detail(&format!("first run: LastTaskResult=0x{result:08X}"));
             let mut record = run_since(&p.log, since);
             for _ in 0..10 {
-                if record.is_some() || matches!(result, 0..=3) {
+                if record.is_some() || matches!(result, 0..=5) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -345,9 +366,9 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
                     }
                     return Ok(());
                 }
-                // nts-time ran (its own exit codes) but recorded nothing, or the scheduler
+                // nts-time ran (its own exit codes, 0 to 5) but recorded nothing, or the scheduler
                 // has not reported yet: not proof that the task cannot run.
-                None if matches!(result, 0..=3) || task::is_scheduler_status(result) => {
+                None if matches!(result, 0..=5) || task::is_scheduler_status(result) => {
                     log.warn("finished without recording a result; it runs again at the next scheduled time");
                     return Ok(());
                 }

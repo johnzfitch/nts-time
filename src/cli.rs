@@ -33,6 +33,7 @@ pub(crate) fn usage() -> ! {
          \x20               [--min-agree N] [--max-offset SECS] [--step-threshold SECS]\n\
          \x20               [--max-slew-ppm PPM] [--log FILE.jsonl]\n\
          \x20      nts-time install [--servers host=group,...] [--interval MINUTES]\n\
+         \x20                        [--replace-domain-time]\n\
          \x20      nts-time uninstall\n\
          Without --apply nothing on the clock is changed."
     );

@@ -18,7 +18,7 @@ pub(super) fn sentence(e: &str) -> String {
     s
 }
 
-/// "8 of 8 agree", from a run record.
+/// "8 of 8 agree, to within ±3.1 ms", from a run record.
 pub(super) fn servers_summary(v: &serde_json::Value) -> Option<String> {
     let servers = v["servers"].as_array()?;
     let responded = servers.iter().filter(|s| !s["best"].is_null()).count();
@@ -27,11 +27,36 @@ pub(super) fn servers_summary(v: &serde_json::Value) -> Option<String> {
         return Some("none answered".into());
     }
     let silent = servers.len() - responded;
-    Some(if silent == 0 {
+    let mut text = if silent == 0 {
         format!("{agree} of {responded} agree")
     } else {
         format!("{agree} of {responded} that answered agree ({silent} did not answer)")
-    })
+    };
+    let selection = &v["selection"];
+    let interval = selection["interval"]
+        .as_array()
+        .and_then(|i| match i.as_slice() {
+            [low, high] => Some([low.as_f64()?, high.as_f64()?]),
+            _ => None,
+        });
+    if let Some(offset) = selection["offset"].as_f64()
+        && let Some(s) = spread(interval, offset)
+    {
+        text.push_str(&format!(", to within ±{}", amount(s)));
+    }
+    Some(text)
+}
+
+/// How far the true correction can be from `offset`, either way, given where the agreeing
+/// servers' intervals overlap: what is left to know once the clock has moved by `offset`.
+/// This is agreement with the servers, not a measured distance from UTC: network paths that
+/// are slower one way than the other, and errors the servers share, are not in it.
+pub(super) fn spread(interval: Option<[f64; 2]>, offset: f64) -> Option<f64> {
+    let [low, high] = interval?;
+    if !(low.is_finite() && high.is_finite() && offset.is_finite()) {
+        return None;
+    }
+    Some((offset - low).max(high - offset).max(0.0))
 }
 
 /// 0.0059 -> "5.9 ms", 3.2 -> "3.2 s", 7200 -> "2.0 h".
@@ -51,16 +76,28 @@ pub(super) fn amount(seconds: f64) -> String {
 }
 
 /// `offset` is the correction the servers ask for: negative means the clock is ahead.
-pub(super) fn clock_error(offset: f64) -> String {
+/// `spread` is how sure they are of it (see [`spread`]).
+pub(super) fn clock_error(offset: f64, spread: Option<f64>) -> String {
     if offset.abs() < ACCURATE {
-        return "this PC's clock is already accurate (within 0.1 ms)".into();
+        return match spread {
+            Some(s) => format!(
+                "this PC's clock already matches them, to within ±{}",
+                amount(s)
+            ),
+            None => "this PC's clock already matches them".into(),
+        };
     }
     let direction = if offset < 0.0 { "ahead" } else { "behind" };
-    format!("this PC's clock is {} {direction}", amount(offset))
+    let within = spread.map_or(String::new(), |s| format!(" (±{})", amount(s)));
+    format!("this PC's clock is {} {direction}{within}", amount(offset))
 }
 
-/// Below this a correction is reported as "already accurate" rather than as "0.0 ms".
+/// Below this a correction is reported as no correction rather than as "0.0 ms".
 pub(super) const ACCURATE: f64 = 0.000_1;
+
+fn run_spread(run: &crate::Run, offset: f64) -> Option<f64> {
+    spread(run.selection.interval, offset)
+}
 
 pub(super) fn check_summary(run: &crate::Run) -> String {
     let responded = run.servers.iter().filter(|s| s.best.is_some()).count();
@@ -73,7 +110,7 @@ pub(super) fn check_summary(run: &crate::Run) -> String {
         format!("{agree} of {responded} that answered agree ({silent} did not answer)")
     };
     match run.selection.offset {
-        Some(o) => format!("{who}; {}", clock_error(o)),
+        Some(o) => format!("{who}; {}", clock_error(o, run_spread(run, o))),
         None => who,
     }
 }
@@ -83,7 +120,7 @@ pub(super) fn check_failure(run: &crate::Run, code: i32, max_offset: f64) -> Str
     match (code, run.selection.offset) {
         (3, Some(o)) => format!(
             "the time servers agree that {}, more than the {} nts-time corrects on its own; set the date and time by hand first",
-            clock_error(o),
+            clock_error(o, run_spread(run, o)),
             amount(max_offset)
         ),
         (2, _) if responded == 0 => {
@@ -114,7 +151,7 @@ pub(super) fn describe_run(v: &serde_json::Value) -> String {
             amount(requested)
         ),
         Some(_) if requested.abs() < ACCURATE => {
-            "clock was already accurate (within 0.1 ms)".into()
+            "clock already matched the time servers; nothing to correct".into()
         }
         Some(_) => format!(
             "clock corrected by {}, gradually over {:.0} s",
@@ -124,6 +161,9 @@ pub(super) fn describe_run(v: &serde_json::Value) -> String {
         None if action.starts_with("refused: no agreement") => {
             "not corrected, the time servers did not agree; it tries again at the next run".into()
         }
+        None if action.starts_with("skipped: another") => {
+            "not corrected, another nts-time run was changing the clock; it tries again at the next run".into()
+        }
         None if action.starts_with("refused: offset") => {
             "not corrected, the clock is off by more than nts-time corrects on its own".into()
         }
@@ -131,12 +171,28 @@ pub(super) fn describe_run(v: &serde_json::Value) -> String {
     }
 }
 
-/// "3 minutes ago" for a runs.jsonl line.
-pub(super) fn ago(v: &serde_json::Value) -> String {
+/// A run that seems to start this far in the future still counts as just now: the clock may
+/// have been set back a little since, by that run itself for one.
+const FUTURE_TOLERANCE: f64 = 120.0;
+
+/// Seconds since a runs.jsonl line's run started, by this PC's clock. `None` when the line
+/// has no start time, or one so far ahead of now that the clock must have been set back
+/// since: how long ago it ran is then unknown.
+pub(super) fn age(v: &serde_json::Value) -> Option<f64> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let secs = (now - v["started_unix"].as_f64().unwrap_or(now)).max(0.0) as u64;
+        .ok()?
+        .as_secs_f64();
+    let age = now - v["started_unix"].as_f64()?;
+    (age.is_finite() && age >= -FUTURE_TOLERANCE).then_some(age.max(0.0))
+}
+
+/// "3 minutes ago" for a runs.jsonl line.
+pub(super) fn ago(v: &serde_json::Value) -> String {
+    let Some(age) = age(v) else {
+        return "time unknown".into();
+    };
+    let secs = age as u64;
     let (n, unit) = match secs {
         0..60 => return "just now".into(),
         60..3_600 => (secs / 60, "minute"),
@@ -230,19 +286,30 @@ mod tests {
         assert_eq!(amount(3.24), "3.2 s");
         assert_eq!(amount(600.0), "10 min");
         assert_eq!(amount(86_400.0), "24.0 h");
-        assert_eq!(clock_error(-0.0059), "this PC's clock is 5.9 ms ahead");
-        assert_eq!(clock_error(2.5), "this PC's clock is 2.5 s behind");
         assert_eq!(
-            clock_error(0.000_04),
-            "this PC's clock is already accurate (within 0.1 ms)"
+            clock_error(-0.0059, None),
+            "this PC's clock is 5.9 ms ahead"
         );
+        assert_eq!(
+            clock_error(2.5, Some(0.0031)),
+            "this PC's clock is 2.5 s behind (±3.1 ms)"
+        );
+        assert_eq!(
+            clock_error(0.000_04, Some(0.0042)),
+            "this PC's clock already matches them, to within ±4.2 ms"
+        );
+        // The far edge of the overlap, either side of the correction.
+        assert_eq!(spread(Some([-0.010, 0.002]), -0.004), Some(0.006));
+        assert_eq!(spread(Some([-0.010, 0.002]), 0.0), Some(0.010));
+        assert_eq!(spread(None, 0.0), None);
+        assert_eq!(spread(Some([f64::NAN, 0.0]), 0.0), None);
         let tiny = serde_json::json!({
             "action": "slewed clock by +0.000040 s",
             "action_detail": {"kind": "slew", "requested": 0.000_04, "slew_seconds": 0.1}
         });
         assert_eq!(
             describe_run(&tiny),
-            "clock was already accurate (within 0.1 ms)"
+            "clock already matched the time servers; nothing to correct"
         );
 
         let slew = serde_json::json!({
@@ -282,6 +349,18 @@ mod tests {
             ago(&serde_json::json!({"started_unix": now - 7_300.0})),
             "2 hours ago"
         );
+        // Set back a little since (by that run's own step, say): still just now.
+        assert_eq!(
+            ago(&serde_json::json!({"started_unix": now + 30.0})),
+            "just now"
+        );
+        // Set back by more, or no start time: unknown, not "just now".
+        assert_eq!(
+            ago(&serde_json::json!({"started_unix": now + 3_600.0})),
+            "time unknown"
+        );
+        assert_eq!(ago(&serde_json::json!({})), "time unknown");
+        assert_eq!(age(&serde_json::json!({"started_unix": "x"})), None);
     }
 
     #[test]
@@ -311,6 +390,13 @@ mod tests {
         assert_eq!(
             servers_summary(&run(&[false, false], 0)).unwrap(),
             "none answered"
+        );
+        let mut agreed = run(&[true; 8], 8);
+        agreed["selection"]["offset"] = serde_json::json!(-0.004);
+        agreed["selection"]["interval"] = serde_json::json!([-0.010, 0.002]);
+        assert_eq!(
+            servers_summary(&agreed).unwrap(),
+            "8 of 8 agree, to within ±6.0 ms"
         );
     }
 
@@ -385,7 +471,7 @@ mod tests {
         let all = run(["a", "b", "c", "d"].map(|h| server(h, true)).into());
         assert_eq!(
             check_summary(&all),
-            "4 of 4 agree; this PC's clock is 5.9 ms ahead"
+            "4 of 4 agree; this PC's clock is 5.9 ms ahead (±7.0 ms)"
         );
         let two_silent = run(vec![
             server("a", true),
@@ -396,7 +482,7 @@ mod tests {
         ]);
         assert_eq!(
             check_summary(&two_silent),
-            "3 of 3 that answered agree (2 did not answer); this PC's clock is 5.9 ms ahead"
+            "3 of 3 that answered agree (2 did not answer); this PC's clock is 5.9 ms ahead (±7.0 ms)"
         );
     }
 }

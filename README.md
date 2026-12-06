@@ -20,7 +20,7 @@ Quick start
 
 <p align="center"><img src="assets/setup-window.png" width="560" alt="The nts-time setup window: seven steps, each marked done, under the heading 'nts-time is installed'"></p>
 
-If the servers don't answer or don't agree, setup stops at the first step, before Windows' time settings are touched. If a later step fails after Windows time sync was turned off, or the first scheduled run cannot start nts-time, setup turns Windows time sync back on with your original settings; a failed reinstall leaves the previous installation running. The window can't be closed while setup is changing things. That's it: nts-time now re-syncs at boot and every 15&nbsp;minutes, and appears in **Settings &rarr; Apps**. Double-clicking it again shows when it last synced, with buttons to update to the file you double-clicked or to uninstall.
+If Group Policy sets this PC's time source, or the PC takes its time from a Windows domain, setup stops before anything else and changes nothing (see [Domain and managed PCs](#domain-and-managed-pcs)). If the servers don't answer or don't agree, setup stops at the first step, before Windows' time settings are touched. If a later step fails after Windows time sync was turned off, or the first scheduled run cannot start nts-time, setup turns Windows time sync back on with your original settings; a failed reinstall leaves the previous installation running. The window can't be closed while setup is changing things. That's it: nts-time now re-syncs at boot and every 15&nbsp;minutes, and appears in **Settings &rarr; Apps**. Double-clicking it again shows when it last synced and how closely the servers agreed, with buttons to update to the file you double-clicked, to uninstall, or to open the folder of logs. Its headline only says the clock is being kept when the last run was recent and corrected it; otherwise it says the check is overdue or did not correct the clock.
 
 The release isn't code-signed yet, so Windows may first show <samp>Windows protected your PC</samp>: choose **More info** &rarr; **Run anyway**, after [verifying the download](#verify).
 
@@ -88,8 +88,8 @@ Everything it touches is listed here, and uninstalling reverses all of it.
 | Tasks `\Microsoft\Windows\Time Synchronization\*` | Ready | Disabled |
 | New scheduled task | &mdash; | `\nts-time\Sync`, runs as SYSTEM at boot (+1&nbsp;min) and every 15&nbsp;min |
 | Program | &mdash; | `%ProgramFiles%\nts-time\nts-time.exe` |
-| Data | &mdash; | `%ProgramData%\nts-time\` (run log, monthly archives, backup; writable by SYSTEM and Administrators only) |
-| Settings &rarr; Apps | &mdash; | *nts-time* entry (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time`) |
+| Data | &mdash; | `%ProgramData%\nts-time\` (run log, monthly archives, backup, `clock.lock`; writable by SYSTEM and Administrators only) |
+| Settings &rarr; Apps | &mdash; | *nts-time* entry (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time`, with `IntervalMinutes` for the status window) |
 
 Your original W32Time settings are saved once, to `%ProgramData%\nts-time\w32time-backup.json`, before anything changes. A reinstall never overwrites that backup.
 
@@ -99,6 +99,15 @@ The elevated installer only loads system DLLs from `System32`, never from the fo
 
 > [!WARNING]
 > Turning <mark>Settings &rarr; Time &amp; language &rarr; Set time automatically</mark> back **on** switches W32Time back to plain NTP. It will then fight nts-time over the clock. Leave it off, or uninstall nts-time first.
+
+### Domain and managed PCs
+
+Setup first checks what sets the clock now, and leaves it alone when someone else is in charge of it:
+
+- **Group Policy sets the time source** (`HKLM\SOFTWARE\Policies\Microsoft\W32Time\Parameters\Type`, from *Configure Windows NTP Client*): setup refuses. W32Time takes that policy over its own settings, so it would go on setting the clock alongside nts-time. Whoever manages the PC can change the policy.
+- **The PC takes its time from its Windows domain** (W32Time type `NT5DS` or `AllSync`): setup refuses unless you run `nts-time install --replace-domain-time` from an administrator prompt. Domain sign-in (Kerberos) needs clocks within 5&nbsp;minutes of the domain controllers, which nts-time keeps, but the domain's time is usually someone else's decision. An update or repair of an installation that already keeps the clock doesn't ask again.
+
+In a virtual machine the host can also set the guest's clock (Hyper-V's time synchronization integration service, VMware Tools' time sync). nts-time doesn't detect this; turn the host's time sync off for the guest if you want nts-time to be the only source.
 
 ---
 
@@ -181,9 +190,11 @@ Reference
 | `--slew-test` | | Diagnostic: runs 0, +500, &minus;500, 0&nbsp;ppm for 10&nbsp;s each and prints the drift actually measured. Needs admin, and moves the clock by &lt;&nbsp;5&nbsp;ms. The raw samples go to a new `slew-test-<unix time>.json` next to `nts-time.exe` |
 | `--version` | | Print version |
 
-Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>64</samp> bad arguments.
+Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>4</samp> another nts-time run was changing the clock for a minute, this one did nothing &middot; <samp>5</samp> run went well but its line could not be added to `--log` &middot; <samp>64</samp> bad arguments.
 
-`nts-time install` takes `--servers` and `--interval MINUTES` (1&ndash;1440, default 15); `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it.
+Only one run changes the clock at a time: `--apply` and `--slew-test` hold `%ProgramData%\nts-time\clock.lock`, which only SYSTEM and Administrators can open, from before the measurement until the run is logged.
+
+`nts-time install` takes `--servers`, `--interval MINUTES` (1&ndash;1440, default 15) and `--replace-domain-time`; `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it.
 
 Use `--version` and `--slew-test` on their own. Combining a diagnostic option with other flags is rejected, so a command such as `--slew-test --version` cannot accidentally move the clock.
 
