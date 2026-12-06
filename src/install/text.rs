@@ -202,30 +202,50 @@ pub(super) fn ago(v: &serde_json::Value) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-/// runs.jsonl gets a line per run and holds up to a month of them: read only this much.
+/// runs.jsonl gets a line per run and holds up to a month of them: read the end only, this
+/// much to start with...
 pub(super) const LOG_WINDOW: u64 = 64 * 1024;
+/// ...and at most this much, for a run with many servers and samples: a line for 32 servers
+/// with 8 samples each is about 80 KB.
+pub(super) const LOG_WINDOW_MAX: u64 = 16 * 1024 * 1024;
 
-/// Complete lines of `log` from byte `from` on, at most `LOG_WINDOW` bytes of them.
-pub(super) fn log_lines(log: &Path, from: u64) -> Vec<String> {
+/// The whole lines at the end of `log`: those in the last `LOG_WINDOW` bytes, or as far back
+/// as it takes (up to `LOG_WINDOW_MAX`) to have at least one, however long it is. Never the
+/// line cut by the window's start, nor one still being written (no newline yet).
+pub(super) fn tail_lines(log: &Path) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(log) else {
         return vec![];
     };
-    let mut bytes = vec![];
-    if f.seek(SeekFrom::Start(from)).is_err() || f.take(LOG_WINDOW).read_to_end(&mut bytes).is_err()
-    {
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
         return vec![];
+    };
+    let mut window = LOG_WINDOW;
+    loop {
+        let from = len.saturating_sub(window);
+        let mut bytes = vec![];
+        if f.seek(SeekFrom::Start(from)).is_err()
+            || (&mut f).take(window).read_to_end(&mut bytes).is_err()
+        {
+            return vec![];
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+        let mut lines: Vec<String> = complete.lines().map(str::to_string).collect();
+        if from > 0 && !lines.is_empty() {
+            // Begins before the window, or exactly at its start: which, is unknown.
+            lines.remove(0);
+        }
+        if !lines.is_empty() || from == 0 || window >= LOG_WINDOW_MAX {
+            return lines;
+        }
+        window = (window * 4).min(LOG_WINDOW_MAX);
     }
-    let text = String::from_utf8_lossy(&bytes);
-    // A line still being written has no newline yet.
-    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
-    complete.lines().map(str::to_string).collect()
 }
 
 /// The newest line of runs.jsonl.
 pub(super) fn last_run(log: &Path) -> Option<serde_json::Value> {
-    let len = std::fs::metadata(log).ok()?.len();
-    log_lines(log, len.saturating_sub(LOG_WINDOW))
+    tail_lines(log)
         .iter()
         .rev()
         .find_map(|l| serde_json::from_str(l).ok())
@@ -236,8 +256,7 @@ pub(super) fn last_run(log: &Path) -> Option<serde_json::Value> {
 /// time, not by where the log ended before: the run may close off last month's log and
 /// start a new one (see `crate::runlog`).
 pub(super) fn run_since(log: &Path, since: f64) -> Option<serde_json::Value> {
-    let len = std::fs::metadata(log).ok()?.len();
-    log_lines(log, len.saturating_sub(LOG_WINDOW))
+    tail_lines(log)
         .iter()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["started_unix"].as_f64().is_some_and(|t| t >= since))
@@ -429,6 +448,16 @@ mod tests {
         assert_eq!(run_since(&path, 1000.0).unwrap()["n"], 1001);
         std::fs::write(&path, &more).unwrap();
         assert_eq!(last_run(&path).unwrap()["n"], 1000);
+        // A last record longer than the first window (many servers, many samples) is read
+        // whole, not lost; alone in the log, too.
+        let long = format!(
+            "{{\"n\":2000,\"started_unix\":2000.5,\"pad\":\"{}\"}}\n",
+            "y".repeat(80 * 1024)
+        );
+        std::fs::write(&path, text.clone() + &long).unwrap();
+        assert_eq!(last_run(&path).unwrap()["n"], 2000);
+        std::fs::write(&path, &long).unwrap();
+        assert_eq!(last_run(&path).unwrap()["n"], 2000);
         let _ = std::fs::remove_file(&path);
         assert!(last_run(&path).is_none());
     }
