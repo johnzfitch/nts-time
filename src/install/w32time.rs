@@ -562,7 +562,7 @@ pub fn may_take_over(
     }
     if is(own, &["NT5DS", "AllSync"]) && !replace_domain_time {
         return Err(format!(
-            "this PC takes its time from its Windows domain (type {}), which domain sign-in relies on. To replace it with nts-time anyway, run \"nts-time install --replace-domain-time\" from an administrator prompt; nothing was changed",
+            "this PC takes its time from its Windows domain (type {}), which domain sign-in relies on: sign-in fails when this PC's clock is more than 5 minutes from the domain controllers', and nts-time follows its NTS servers, not the domain. If the domain controllers keep accurate time and you want nts-time anyway, run \"nts-time install --replace-domain-time\" from an administrator prompt; nothing was changed",
             own.unwrap_or_default()
         ));
     }
