@@ -80,6 +80,13 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Confi
             _ => return Err(format!("unknown or combined diagnostic option: {a}")),
         }
     }
+    if let Some(log) = &c.log
+        && crate::runlog::looks_like_archive(std::path::Path::new(log))
+    {
+        return Err(format!(
+            "--log {log}: a name ending in -YYYY-MM.jsonl is how a closed-off month of another log is named, and that log's rotation would zip it away; choose another name"
+        ));
+    }
     if !(1..=8).contains(&c.samples) {
         return Err("--samples must be between 1 and 8".into());
     }

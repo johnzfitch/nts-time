@@ -204,7 +204,7 @@ Use `--version` and `--slew-test` on their own. Combining a diagnostic option wi
 <details>
 <summary><b>Reading the log</b></summary>
 
-Every run is one line in `%ProgramData%\nts-time\runs.jsonl`, about 10&nbsp;KB with every sample from every server. On the first run of each month (UTC) the previous month's file is zipped to `runs-YYYY-MM.zip` beside it, about 5&nbsp;MB, which Explorer opens like a folder; a log that reaches 100&nbsp;MB first is zipped early. Once the archives together pass 1&nbsp;GB the oldest are deleted, which at 15-minute runs takes well over a decade. Summary of the latest runs:
+Every run is one line in `%ProgramData%\nts-time\runs.jsonl`, about 10&nbsp;KB with every sample from every server. On the first run of each month (UTC) the previous month's file is zipped to `runs-YYYY-MM.zip` beside it, about 5&nbsp;MB, which Explorer opens like a folder; a log that reaches 100&nbsp;MB first is zipped early. Once the archives together pass 1&nbsp;GB the oldest are deleted, which at 15-minute runs takes well over a decade. A `--log` of your own is rotated the same way, so its name can't itself end in `-YYYY-MM.jsonl`: that's how another log's archived months are named. Summary of the latest runs:
 
 ```powershell
 Get-Content $env:ProgramData\nts-time\runs.jsonl -Tail 10 | ForEach-Object {

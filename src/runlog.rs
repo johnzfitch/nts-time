@@ -247,11 +247,26 @@ fn archive_key(name: &str, stem: &str, extension: &str) -> Option<(i64, u32, u32
     fields.next().is_none().then_some((year, month, n))
 }
 
+/// Whether a log at `path` would be taken for a closed-off month of another log beside it
+/// (`office-2026-11.jsonl` for `office.jsonl`'s), which that log's rotation zips and
+/// deletes. `--log` refuses such a name.
+pub(crate) fn looks_like_archive(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.char_indices()
+        .filter(|&(i, c)| c == '-' && i > 0)
+        .any(|(i, _)| archive_key(name, &name[..i], "jsonl").is_some())
+}
+
 /// Compresses every closed-off `.jsonl` into its `.zip` and then deletes it. One that
-/// cannot be is left for the next run, and the others are still done.
+/// cannot be is left for the next run, and the others are still done. One with a lock
+/// beside it is the live log of some run (one written before `--log` refused such names):
+/// left alone.
 fn compress_closed(dir: &Path, stem: &str) -> Vec<String> {
     siblings(dir, stem, "jsonl")
         .into_iter()
+        .filter(|(_, jsonl)| !with_suffix(jsonl, ".lock").exists())
         .filter_map(|(_, jsonl)| compress_one(&jsonl).err())
         .collect()
 }
@@ -503,13 +518,7 @@ mod tests {
     fn a_log_name_with_a_dot_in_its_stem_rotates_month_after_month() {
         let dir = scratch("dotted");
         let log = dir.join("nts.runs.jsonl");
-        std::fs::write(
-            &log,
-            record(NOV_30)
-                + "
-",
-        )
-        .unwrap();
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
         assert_eq!(log_run(&log, &record(DEC_1), at(DEC_1)), None);
         assert_eq!(names(&dir), ["nts.runs-2026-11.zip", "nts.runs.jsonl"]);
         // The second rotation is the one that used to search for a free name forever.
@@ -522,6 +531,41 @@ mod tests {
                 "nts.runs-2026-12.zip",
                 "nts.runs.jsonl"
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_live_log_named_like_an_archive_is_never_zipped_away() {
+        assert!(looks_like_archive(Path::new(
+            r"C:\logs\office-2026-11.jsonl"
+        )));
+        assert!(looks_like_archive(Path::new("a-b-2026-11-2.jsonl")));
+        assert!(!looks_like_archive(Path::new("office.jsonl")));
+        assert!(!looks_like_archive(Path::new("office-2026-11.log")));
+        assert!(!looks_like_archive(Path::new("-2026-11.jsonl")));
+        assert!(!looks_like_archive(Path::new("office-2026-13.jsonl")));
+        // Codex's case: office-2026-11.jsonl is the live log of another run (it has its
+        // lock), and office.jsonl's rotation must leave it be.
+        let dir = scratch("collide");
+        let other = dir.join("office-2026-11.jsonl");
+        std::fs::write(&other, record(NOV_30) + "\n").unwrap();
+        drop(lock(&other, Duration::ZERO).unwrap());
+        let log = dir.join("office.jsonl");
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
+        log_run(&log, &record(DEC_1), at(DEC_1));
+        assert!(other.exists(), "another run's live log was deleted");
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            record(NOV_30)
+                + "
+"
+        );
+        // This log was still closed off, under a free name.
+        assert!(
+            dir.join("office-2026-11-2.zip").exists(),
+            "{:?}",
+            names(&dir)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
