@@ -351,10 +351,10 @@ fn prune(dir: &Path, stem: &str, keep_bytes: u64) -> Result<(), String> {
 
 // ---------------------------------------------------------------- zip
 
-/// A zip archive holding one Deflate-compressed file (PKWARE APPNOTE 6.3, no ZIP64: the
-/// live log is closed off long before 4 GiB).
 /// Whether `zip`, as `zip_one` writes one, holds `data` under `name`: by the name, CRC-32 and
-/// length in its local header, without inflating it.
+/// length in its local header, without inflating it. A zip that leaves those to a data
+/// descriptor after the file (flag bit 3, zeros in the header) is not one `zip_one` wrote,
+/// and it would seem to hold an empty file: it holds nothing here.
 fn zip_holds(zip: &Path, name: &str, data: &[u8]) -> bool {
     let mut head = vec![];
     if open_input(zip)
@@ -367,12 +367,15 @@ fn zip_holds(zip: &Path, name: &str, data: &[u8]) -> bool {
     let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
     let u32_at = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes"));
     u32_at(0) == 0x0403_4b50
+        && u16_at(6) & 0x0008 == 0
         && u32_at(14) == crc32(data)
         && u64::from(u32_at(22)) == data.len() as u64
         && usize::from(u16_at(26)) == name.len()
         && &head[30..30 + name.len()] == name.as_bytes()
 }
 
+/// A zip archive holding one Deflate-compressed file (PKWARE APPNOTE 6.3, no ZIP64: the
+/// live log is closed off long before 4 GiB).
 fn zip_one(name: &str, data: &[u8], modified: SystemTime) -> Result<Vec<u8>, String> {
     let too_big = || format!("{name} is too large for a zip without ZIP64");
     let size = u32::try_from(data.len()).map_err(|_| too_big())?;
@@ -603,6 +606,21 @@ mod tests {
             "{:?}",
             names(&dir)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zip_with_a_data_descriptor_holds_no_empty_log() {
+        let dir = scratch("descriptor");
+        let zip = dir.join("office-2026-11.zip");
+        let name = "office-2026-11.jsonl";
+        let mut bytes = zip_one(name, b"", at(NOV_30)).unwrap();
+        std::fs::write(&zip, &bytes).unwrap();
+        assert!(zip_holds(&zip, name, b""));
+        // Another program's zip: CRC and length after the data, zeros in the header.
+        bytes[6] |= 0x08;
+        std::fs::write(&zip, &bytes).unwrap();
+        assert!(!zip_holds(&zip, name, b""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
