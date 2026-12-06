@@ -2,6 +2,7 @@
 //! sample and the lowest-delay one.
 
 use std::io::Cursor;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -124,10 +125,47 @@ pub(crate) async fn join_in_order<F: Future>(
 
 /// A server's NTS session after key exchange, ready to be sampled.
 pub(crate) struct Session {
+    /// One per request: `samples` of them, then spares for trying another address.
     cookies: Vec<Vec<u8>>,
+    samples: usize,
     c2s: Box<dyn Cipher>,
     s2c: Box<dyn Cipher>,
+    /// Connected to `addr`, one of the NTP server's addresses.
     sock: UdpSocket,
+    addr: SocketAddr,
+    /// The server's other addresses, in the resolver's order, not tried yet.
+    others: Vec<SocketAddr>,
+    /// The NTP server as the key exchange named it, `host:port`.
+    name: String,
+    reply_timeout: Duration,
+}
+
+/// How many more of an NTP server's addresses are tried when the first gives no answer at
+/// all: a name with an IPv6 address on a PC without an IPv6 route, say. Each costs a cookie
+/// and at most one more reply timeout.
+const MORE_ADDRESSES: usize = 2;
+
+/// Whether a failed exchange is one that another address of the server might answer: no
+/// valid reply at all, or the request could not be sent. Not a reply that was authentic and
+/// turned down (kiss-o'-death, unsynchronised, implausible): that is the server's answer.
+fn unanswered(error: &str) -> bool {
+    error.starts_with("no valid response") || error.starts_with("send") || error.starts_with("recv")
+}
+
+/// A UDP socket connected to `addr`.
+async fn connect_udp(addr: SocketAddr) -> Result<UdpSocket, String> {
+    let bind = if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = UdpSocket::bind(bind)
+        .await
+        .map_err(|e| format!("bind for {addr}: {e}"))?;
+    sock.connect(addr)
+        .await
+        .map_err(|e| format!("connect udp {addr}: {e}"))?;
+    Ok(sock)
 }
 
 /// Phase one for a server: NTS key exchange, resolving the NTP address and connecting the
@@ -165,17 +203,62 @@ pub(crate) async fn connect_server(
 }
 
 /// Phase two for a server: the authenticated NTP exchanges, keeping the lowest-delay sample.
+/// Until a reply comes, an address that gives no answer is left for the server's next one
+/// (at most `MORE_ADDRESSES` more); once one has answered, the rest of the samples go there.
 pub(crate) async fn sample_server(mut r: ServerResult, session: Option<Session>) -> ServerResult {
     if let Some(session) = session {
-        let c2s: Option<&dyn Cipher> = Some(session.c2s.as_ref());
-        let s2c: Option<&dyn Cipher> = Some(session.s2c.as_ref());
-        for (i, cookie) in session.cookies.iter().enumerate() {
+        let Session {
+            cookies,
+            samples,
+            c2s,
+            s2c,
+            mut sock,
+            mut addr,
+            others,
+            name,
+            reply_timeout,
+        } = session;
+        let c2s: Option<&dyn Cipher> = Some(c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(s2c.as_ref());
+        let mut others = others.into_iter();
+        let mut switched = 0;
+        let mut counted = 0;
+        for (i, cookie) in cookies.iter().enumerate() {
+            if counted == samples {
+                break;
+            }
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            match one_sample(&session.sock, cookie, &c2s, &s2c, Duration::from_secs(3)).await {
-                Ok(s) => r.samples.push(s),
-                Err(e) => r.sample_errors.push(e),
+            match one_sample(&sock, cookie, &c2s, &s2c, reply_timeout).await {
+                Ok(s) => {
+                    r.samples.push(s);
+                    counted += 1;
+                }
+                Err(e) => {
+                    r.sample_errors.push(format!("{addr}: {e}"));
+                    let mut moved = false;
+                    if r.samples.is_empty() && unanswered(&e) && switched < MORE_ADDRESSES {
+                        for next in others.by_ref() {
+                            match connect_udp(next).await {
+                                Ok(s) => {
+                                    (sock, addr) = (s, next);
+                                    moved = true;
+                                    break;
+                                }
+                                Err(e) => r.sample_errors.push(e),
+                            }
+                        }
+                    }
+                    if moved {
+                        // This request does not count against the samples: it is made again
+                        // to the next address, with a spare cookie.
+                        switched += 1;
+                        r.ntp_server = Some(format!("{name} ({addr})"));
+                    } else {
+                        counted += 1;
+                    }
+                }
             }
         }
         if r.samples.is_empty() {
@@ -213,36 +296,53 @@ async fn key_exchange(
     r.ke_ms = Some(ke_start.elapsed().as_secs_f64() * 1e3);
 
     let mut nts = res.nts;
-    // Each request consumes its own cookie; cookies are never reused.
-    let cookies: Vec<Vec<u8>> = (0..n).filter_map(|_| nts.get_cookie()).collect();
+    // Each request consumes its own cookie; cookies are never reused. Spares, when the
+    // server gave enough, for asking another of its addresses (see `sample_server`).
+    let cookies: Vec<Vec<u8>> = (0..n + MORE_ADDRESSES)
+        .filter_map(|_| nts.get_cookie())
+        .collect();
     let (c2s, s2c) = (*nts).get_keys();
 
-    let addr = timeout(
+    // Every address now, in phase one, so phase two never waits on the resolver.
+    let mut addrs: Vec<SocketAddr> = vec![];
+    for a in timeout(
         Duration::from_secs(5),
         lookup_host((res.remote.as_str(), res.port)),
     )
     .await
     .map_err(|_| format!("resolve {}: timed out", res.remote))?
     .map_err(|e| format!("resolve {}: {e}", res.remote))?
-    .next()
-    .ok_or_else(|| format!("resolve {}: no address", res.remote))?;
-    r.ntp_server = Some(format!("{}:{} ({addr})", res.remote, res.port));
-    let bind = if addr.is_ipv4() {
-        "0.0.0.0:0"
+    {
+        if !addrs.contains(&a) {
+            addrs.push(a);
+        }
+    }
+    let name = format!("{}:{}", res.remote, res.port);
+    let mut addrs = addrs.into_iter();
+    let mut problems = vec![];
+    for addr in addrs.by_ref() {
+        match connect_udp(addr).await {
+            Ok(sock) => {
+                r.ntp_server = Some(format!("{name} ({addr})"));
+                return Ok(Session {
+                    cookies,
+                    samples: n,
+                    c2s,
+                    s2c,
+                    sock,
+                    addr,
+                    others: addrs.collect(),
+                    name,
+                    reply_timeout: Duration::from_secs(3),
+                });
+            }
+            Err(e) => problems.push(e),
+        }
+    }
+    Err(if problems.is_empty() {
+        format!("resolve {}: no address", res.remote)
     } else {
-        "[::]:0"
-    };
-    let sock = UdpSocket::bind(bind)
-        .await
-        .map_err(|e| format!("bind: {e}"))?;
-    sock.connect(addr)
-        .await
-        .map_err(|e| format!("connect udp: {e}"))?;
-    Ok(Session {
-        cookies,
-        c2s,
-        s2c,
-        sock,
+        problems.join("; ")
     })
 }
 
@@ -404,6 +504,82 @@ mod tests {
             .unwrap()
             .0
             .into_owned()
+    }
+
+    #[test]
+    fn only_a_server_that_does_not_answer_is_asked_at_its_next_address() {
+        assert!(unanswered(
+            "no valid response before deadline; last rejection: None"
+        ));
+        assert!(unanswered(
+            "send: A socket operation was attempted to an unreachable network. (os error 10051)"
+        ));
+        assert!(!unanswered("kiss-o'-death RATE"));
+        assert!(!unanswered("server reports itself unsynchronised"));
+        assert!(!unanswered("implausible timestamps (delay 3.000000 s)"));
+    }
+
+    /// Answers each request on `server` as a synchronised stratum-1 server would.
+    async fn answer(server: &UdpSocket, count: usize) {
+        let keys = statime_ntp::test_cookie();
+        let c2s: Option<&dyn Cipher> = Some(keys.c2s.as_ref());
+        let s2c: Option<&dyn Cipher> = Some(keys.s2c.as_ref());
+        for _ in 0..count {
+            let mut buf = [0u8; 2048];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let (mut packet, _) = NtpPacket::deserialize(&buf[..n], &c2s).unwrap();
+            let now = to_ntp(SystemTime::now()).unwrap().0;
+            let fields = header_template(0, 4, now);
+            packet.set_mode(fields.mode());
+            packet.set_stratum(1);
+            packet.set_leap(fields.leap());
+            packet.set_origin_timestamp(packet.transmit_timestamp());
+            packet.set_receive_timestamp(fields.receive_timestamp());
+            packet.set_transmit_timestamp(fields.receive_timestamp());
+            let mut out = [0u8; 2048];
+            let mut cur = Cursor::new(&mut out[..]);
+            packet.serialize(&mut cur, &s2c, None).unwrap();
+            let len = cur.position() as usize;
+            server.send_to(&out[..len], peer).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_silent_at_its_first_address_is_sampled_at_the_next() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (first, second) = (silent.local_addr().unwrap(), server.local_addr().unwrap());
+        let keys = statime_ntp::test_cookie();
+        let session = Session {
+            cookies: vec![vec![0; 32]; 2 + MORE_ADDRESSES],
+            samples: 2,
+            c2s: keys.c2s,
+            s2c: keys.s2c,
+            sock: connect_udp(first).await.unwrap(),
+            addr: first,
+            others: vec![second],
+            name: "ntp.example:123".into(),
+            reply_timeout: Duration::from_millis(300),
+        };
+        let r = ServerResult {
+            host: "ntp.example".into(),
+            group: "example".into(),
+            ke_ms: None,
+            ntp_server: Some(format!("ntp.example:123 ({first})")),
+            samples: vec![],
+            sample_errors: vec![],
+            best: None,
+            error: None,
+        };
+        // Bounded, so a client that never asks the second address fails here, not hangs.
+        let serve = timeout(Duration::from_secs(5), answer(&server, 2));
+        let (r, _) = tokio::join!(sample_server(r, Some(session)), serve);
+        // Both samples, from the second address; the first one's silence on record.
+        assert_eq!(r.samples.len(), 2, "{:?}", r.sample_errors);
+        assert!(r.error.is_none());
+        assert_eq!(r.ntp_server, Some(format!("ntp.example:123 ({second})")));
+        assert_eq!(r.sample_errors.len(), 1);
+        assert!(r.sample_errors[0].starts_with(&first.to_string()));
     }
 
     #[test]
