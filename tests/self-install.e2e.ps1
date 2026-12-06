@@ -268,6 +268,13 @@ $who = @($logLockAcl.Access | ForEach-Object { $_.IdentityReference.Translate([S
 # Only SYSTEM and Administrators: setup trusts nothing else in the data folder.
 Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "runs.jsonl.lock grants $($who -join ',')"
 
+# 1c. Update from the status window (install --keep-settings): the interval chosen at
+#     install stays, instead of going back to the default.
+& $Exe install --keep-settings
+Assert-True ($LASTEXITCODE -eq 0) "update exited $LASTEXITCODE"
+Assert-Installed 30
+Assert-FreshRun 'update'
+
 # 2. Reinstall over it: same result, and the original backup is kept.
 & $Exe install
 Assert-True ($LASTEXITCODE -eq 0) "reinstall exited $LASTEXITCODE"

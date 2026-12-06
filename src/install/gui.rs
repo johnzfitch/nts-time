@@ -839,7 +839,11 @@ impl State {
             Action::Update => "install",
             Action::Uninstall => "uninstall",
         };
-        let args = [verb.to_string(), super::WINDOW_FLAG.to_string()];
+        let mut args = vec![verb.to_string(), super::WINDOW_FLAG.to_string()];
+        if matches!(action, Action::Update) {
+            // The servers and interval chosen at install stay (see `setup::kept_settings`).
+            args.push("--keep-settings".to_string());
+        }
         match super::os::relaunch_elevated(&args, false) {
             Ok(_) => unsafe {
                 DestroyWindow(self.hwnd);

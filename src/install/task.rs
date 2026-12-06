@@ -231,6 +231,82 @@ pub fn is_scheduler_status(result: i32) -> bool {
     (0x0004_1300..=0x0004_13FF).contains(&result)
 }
 
+/// What the installed task was registered with: its `--servers` (`None`: the defaults) and
+/// how often it runs, in minutes. `None` when there is no task. Needs elevation.
+pub fn installed_settings() -> Result<Option<(Option<String>, u32)>, String> {
+    let Some(t) = task(FOLDER, NAME)? else {
+        return Ok(None);
+    };
+    let xml = unsafe { t.Xml() }
+        .map_err(|e| com("read task \\nts-time\\Sync", e))?
+        .to_string();
+    settings_in(&xml).map(Some)
+}
+
+/// The `--servers` and interval in a task's XML, as Task Scheduler gives it back.
+fn settings_in(xml: &str) -> Result<(Option<String>, u32), String> {
+    let element = |name: &str| -> Option<String> {
+        let open = format!("<{name}>");
+        let start = xml.find(&open)? + open.len();
+        let end = xml[start..].find('<')? + start;
+        Some(xml_unescape(&xml[start..end]))
+    };
+    let interval = element("Interval").ok_or("the installed task has no repeat interval")?;
+    let minutes = minutes_in(&interval)
+        .filter(|m| (1..=1440).contains(m))
+        .ok_or_else(|| {
+            format!("the installed task's interval {interval} is not 1 to 1440 minutes")
+        })?;
+    let arguments = element("Arguments").ok_or("the installed task has no arguments")?;
+    let servers = match arguments.split_once(" --servers \"") {
+        None => None,
+        Some((_, rest)) => Some(
+            rest.split_once('"')
+                .ok_or("the installed task's --servers has no closing quote")?
+                .0
+                .to_string(),
+        ),
+    };
+    Ok((servers, minutes))
+}
+
+/// Whole minutes in a duration as Task Scheduler writes one: PT15M, PT1H30M, P1D. `None` for
+/// anything else (months, seconds, fractions).
+fn minutes_in(duration: &str) -> Option<u32> {
+    let (mut total, mut number, mut in_time, mut any) = (0u64, None::<u64>, false, false);
+    for c in duration.strip_prefix('P')?.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                let digit = u64::from(c as u8 - b'0');
+                number = Some(number.unwrap_or(0).checked_mul(10)?.checked_add(digit)?);
+                continue;
+            }
+            'T' if !in_time && number.is_none() => {
+                in_time = true;
+                continue;
+            }
+            'D' if !in_time => 1440,
+            'H' if in_time => 60,
+            'M' if in_time => 1,
+            _ => return None,
+        };
+        total = total.checked_add(number.take()?.checked_mul(unit)?)?;
+        any = true;
+    }
+    if number.is_some() || !any {
+        return None;
+    }
+    u32::try_from(total).ok()
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -318,6 +394,46 @@ mod tests {
         assert!(x.contains("<Delay>PT1M</Delay>"));
         assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert!(x.contains("<Enabled>false</Enabled>\n  </Settings>"));
+    }
+
+    #[test]
+    fn an_installed_tasks_servers_and_interval_are_read_back() {
+        let args = r#"--apply --log "C:\ProgramData\nts-time\runs.jsonl" --servers "a.example=one,b.example=two""#;
+        let x = definition(
+            r"C:\Program Files\nts-time\nts-time.exe",
+            args,
+            30,
+            "2026-11-29T10:01:00Z",
+            false,
+        );
+        assert_eq!(
+            settings_in(&x).unwrap(),
+            (Some("a.example=one,b.example=two".to_string()), 30)
+        );
+        // The defaults: no --servers.
+        let x = definition(
+            "nts-time.exe",
+            r#"--apply --log "C:\x\runs.jsonl""#,
+            15,
+            "2026-11-29T10:01:00Z",
+            false,
+        );
+        assert_eq!(settings_in(&x).unwrap(), (None, 15));
+        // How Task Scheduler gives intervals back (it rewrites PT60M as PT1H).
+        for (d, m) in [
+            ("PT15M", 15),
+            ("PT1H", 60),
+            ("PT1H30M", 90),
+            ("P1D", 1440),
+            ("PT1440M", 1440),
+        ] {
+            assert_eq!(minutes_in(d), Some(m), "{d}");
+        }
+        for d in ["", "P", "PT", "P1M", "PT30S", "PT1.5H", "15", "PT15"] {
+            assert_eq!(minutes_in(d), None, "{d}");
+        }
+        let two_days = x.replace("PT15M", "P2D");
+        assert!(settings_in(&two_days).is_err());
     }
 
     #[test]

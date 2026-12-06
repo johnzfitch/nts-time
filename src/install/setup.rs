@@ -52,7 +52,32 @@ pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Resul
     result
 }
 
+/// The status window's Update: the options with the servers and interval the installed
+/// task runs with, so an update does not put back the defaults. Those are checked as if
+/// given on the command line; ones that are not fit stop setup. No task: the options as
+/// they are.
+fn kept_settings(opts: &InstallOptions) -> Result<InstallOptions, String> {
+    let Some((servers, interval_minutes)) = task::installed_settings()? else {
+        return Ok(opts.clone());
+    };
+    if let Some(s) = &servers {
+        super::check_servers(s).map_err(|e| format!("the installed task's servers: {e}"))?;
+    }
+    Ok(InstallOptions {
+        servers,
+        interval_minutes,
+        ..opts.clone()
+    })
+}
+
 pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), String> {
+    let kept;
+    let opts = if opts.keep_settings {
+        kept = kept_settings(opts)?;
+        &kept
+    } else {
+        opts
+    };
     let p = Paths::new()?;
     let checker = Checker::default();
     let source =
@@ -91,6 +116,13 @@ pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), 
         env!("CARGO_PKG_VERSION"),
         source.display()
     ));
+    if opts.keep_settings {
+        log.detail(&format!(
+            "keeping the installed settings: servers {}, every {} min",
+            opts.servers.as_deref().unwrap_or("(the defaults)"),
+            opts.interval_minutes
+        ));
+    }
     log.detail(&format!(
         "W32Time Type={} (Group Policy: {})",
         own.as_deref().unwrap_or("(none)"),

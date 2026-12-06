@@ -69,9 +69,13 @@ impl Paths {
     }
 }
 
+#[derive(Clone)]
 pub struct InstallOptions {
     pub servers: Option<String>,
     pub interval_minutes: u32,
+    /// Keep the servers and interval the installed task runs with (the status window's
+    /// Update; see `setup::kept_settings`).
+    pub keep_settings: bool,
     /// Take over from Windows domain time (see `w32time::may_take_over`).
     pub replace_domain_time: bool,
 }
@@ -81,33 +85,46 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions, String> {
     let mut opts = InstallOptions {
         servers: None,
         interval_minutes: 15,
+        keep_settings: false,
         replace_domain_time: false,
     };
+    let mut chosen = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("missing value for {a}"));
         match a.as_str() {
-            "--servers" => opts.servers = Some(val()?.clone()),
+            "--servers" => {
+                opts.servers = Some(val()?.clone());
+                chosen = true;
+            }
+            "--keep-settings" => opts.keep_settings = true,
             "--replace-domain-time" => opts.replace_domain_time = true,
             "--interval" => {
                 opts.interval_minutes = val()?
                     .parse()
                     .ok()
                     .filter(|m| (1..=1440).contains(m))
-                    .ok_or("--interval must be a whole number of minutes from 1 to 1440")?
+                    .ok_or("--interval must be a whole number of minutes from 1 to 1440")?;
+                chosen = true;
             }
             _ => return Err(format!("unknown install option: {a}")),
         }
     }
+    if opts.keep_settings && chosen {
+        return Err("--keep-settings keeps the installed --servers and --interval: give it alone, or give those".into());
+    }
     if let Some(s) = &opts.servers {
-        if !task_safe_servers(s) {
-            return Err(
-                "--servers may only contain letters, digits and . : = , _ - and spaces".into(),
-            );
-        }
-        crate::parse_args(["--servers".to_string(), s.clone()])?;
+        check_servers(s)?;
     }
     Ok(opts)
+}
+
+/// A `--servers` value fit for the task's arguments and for nts-time itself.
+pub(super) fn check_servers(s: &str) -> Result<(), String> {
+    if !task_safe_servers(s) {
+        return Err("--servers may only contain letters, digits and . : = , _ - and spaces".into());
+    }
+    crate::parse_args(["--servers".to_string(), s.to_string()]).map(|_| ())
 }
 
 /// The `--servers` value ends up inside the SYSTEM task's argument string: only the characters
@@ -246,13 +263,20 @@ pub fn interactive() -> i32 {
     let syncing = exe_present && w32time::sync_is_off().unwrap_or(true) && !task_off;
     if !syncing {
         if os::is_elevated() {
+            // A repair keeps what a task left from before was set up with.
             return in_window(Some(InstallOptions {
                 servers: None,
                 interval_minutes: 15,
+                keep_settings: true,
                 replace_domain_time: false,
             }));
         }
-        return match os::relaunch_elevated(&["install".into(), WINDOW_FLAG.into()], false) {
+        let args = [
+            "install".into(),
+            WINDOW_FLAG.into(),
+            "--keep-settings".into(),
+        ];
+        return match os::relaunch_elevated(&args, false) {
             Ok(_) => 0,
             Err(e) => {
                 gui::message(&format!("Setup did not run: {e}."), true);
@@ -450,6 +474,17 @@ mod tests {
         .unwrap();
         assert_eq!(o.interval_minutes, 30);
         assert_eq!(parse_install_args(&[]).unwrap().interval_minutes, 15);
+        let keep = parse_install_args(&args(&["--keep-settings"])).unwrap();
+        assert!(keep.keep_settings && keep.servers.is_none());
+        assert!(parse_install_args(&args(&["--keep-settings", "--interval", "30"])).is_err());
+        assert!(
+            parse_install_args(&args(&[
+                "--servers",
+                "a.example=one,b.example=two,c.example=three",
+                "--keep-settings"
+            ]))
+            .is_err()
+        );
         for bad in [
             vec!["--interval", "0"],
             vec!["--interval", "1441"],
