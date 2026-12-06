@@ -54,30 +54,30 @@ pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Resul
 
 /// The status window's Update: the options with the servers and interval the installed
 /// task runs with, so an update does not put back the defaults. Those are checked as if
-/// given on the command line; ones that are not fit stop setup. No task: the options as
-/// they are.
-fn kept_settings(opts: &InstallOptions) -> Result<InstallOptions, String> {
+/// given on the command line; ones that are not fit stop setup. `None` when there is no
+/// task to keep them from (a first install): then the options stay as they are.
+fn kept_settings(opts: &InstallOptions) -> Result<Option<InstallOptions>, String> {
     let Some((servers, interval_minutes)) = task::installed_settings()? else {
-        return Ok(opts.clone());
+        return Ok(None);
     };
     if let Some(s) = &servers {
         super::check_servers(s).map_err(|e| format!("the installed task's servers: {e}"))?;
     }
-    Ok(InstallOptions {
+    Ok(Some(InstallOptions {
         servers,
         interval_minutes,
         ..opts.clone()
-    })
+    }))
 }
 
 pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), String> {
-    let kept;
-    let opts = if opts.keep_settings {
-        kept = kept_settings(opts)?;
-        &kept
+    let kept = if opts.keep_settings {
+        kept_settings(opts)?
     } else {
-        opts
+        None
     };
+    let from_task = kept.is_some();
+    let opts = kept.as_ref().unwrap_or(opts);
     let p = Paths::new()?;
     let checker = Checker::default();
     let source =
@@ -116,7 +116,7 @@ pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), 
         env!("CARGO_PKG_VERSION"),
         source.display()
     ));
-    if opts.keep_settings {
+    if from_task {
         log.detail(&format!(
             "keeping the installed settings: servers {}, every {} min",
             opts.servers.as_deref().unwrap_or("(the defaults)"),
