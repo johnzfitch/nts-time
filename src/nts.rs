@@ -43,7 +43,12 @@ pub(crate) struct ServerResult {
     pub(crate) ke_ms: Option<f64>,
     pub(crate) ntp_server: Option<String>,
     pub(crate) samples: Vec<Sample>,
+    /// One per request that failed, so that with `samples` they count the requests made.
     pub(crate) sample_errors: Vec<String>,
+    /// Addresses of the NTP server that could not even be set up to ask (no request sent):
+    /// kept apart so they never count as samples. Left out of the log when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) address_errors: Vec<String>,
     pub(crate) best: Option<Sample>,
     pub(crate) error: Option<String>,
 }
@@ -210,6 +215,7 @@ pub(crate) async fn connect_server(
         ntp_server: None,
         samples: vec![],
         sample_errors: vec![],
+        address_errors: vec![],
         best: None,
         error: None,
     };
@@ -266,7 +272,7 @@ pub(crate) async fn sample_server(mut r: ServerResult, session: Option<Session>)
                                     moved = true;
                                     break;
                                 }
-                                Err(e) => r.sample_errors.push(e),
+                                Err(e) => r.address_errors.push(e),
                             }
                         }
                     }
@@ -344,6 +350,7 @@ async fn key_exchange(
         match connect_udp(addr).await {
             Ok(sock) => {
                 r.ntp_server = Some(format!("{name} ({addr})"));
+                r.address_errors = problems;
                 return Ok(Session {
                     cookies,
                     samples: n,
@@ -597,7 +604,8 @@ mod tests {
             s2c: keys.s2c,
             sock: connect_udp(first).await.unwrap(),
             addr: first,
-            others: vec![second],
+            // Windows will not connect a socket to 0.0.0.0: no request goes there, so no sample.
+            others: vec!["0.0.0.0:123".parse().unwrap(), second],
             name: "ntp.example:123".into(),
             reply_timeout: Duration::from_millis(300),
         };
@@ -608,6 +616,7 @@ mod tests {
             ntp_server: Some(format!("ntp.example:123 ({first})")),
             samples: vec![],
             sample_errors: vec![],
+            address_errors: vec![],
             best: None,
             error: None,
         };
@@ -619,6 +628,7 @@ mod tests {
         assert!(r.error.is_none());
         assert_eq!(r.ntp_server, Some(format!("ntp.example:123 ({second})")));
         assert_eq!(r.sample_errors.len(), 1);
+        assert_eq!(r.address_errors.len(), 1, "{:?}", r.address_errors);
         assert!(r.sample_errors[0].starts_with(&first.to_string()));
     }
 

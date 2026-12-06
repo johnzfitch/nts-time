@@ -143,6 +143,7 @@ mod tests {
             ntp_server: None,
             samples: vec![],
             sample_errors: vec![],
+            address_errors: vec![],
             best: offset.map(|offset| Sample {
                 t1_unix_ns: 0,
                 t2_rel: 0.0,
