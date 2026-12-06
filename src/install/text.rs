@@ -251,15 +251,27 @@ pub(super) fn last_run(log: &Path) -> Option<serde_json::Value> {
         .find_map(|l| serde_json::from_str(l).ok())
 }
 
-/// The first line runs.jsonl got after it was `offset` bytes long.
-/// The first run in the log that started at or after `since` (seconds since 1970). By start
-/// time, not by where the log ended before: the run may close off last month's log and
-/// start a new one (see `crate::runlog`).
-pub(super) fn run_since(log: &Path, since: f64) -> Option<serde_json::Value> {
-    tail_lines(log)
+/// The log's last whole line, to tell later lines from it (see [`run_after`]).
+pub(super) fn last_line(log: &Path) -> Option<String> {
+    tail_lines(log).pop()
+}
+
+/// The first run record the log got after `before`, its last line when the run was started
+/// (`None`: it had none). By the log's own lines, not by start times: a run that set the
+/// clock back leaves a record that starts "later" than a run after it. When `before` is no
+/// longer there, the run closed off the month (see `crate::runlog`) and the log holds only
+/// lines written since.
+pub(super) fn run_after(log: &Path, before: Option<&str>) -> Option<serde_json::Value> {
+    lines_after(tail_lines(log), before)
         .iter()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v["started_unix"].as_f64().is_some_and(|t| t >= since))
+        .find_map(|l| serde_json::from_str(l).ok())
+}
+
+fn lines_after(mut lines: Vec<String>, before: Option<&str>) -> Vec<String> {
+    if let Some(i) = before.and_then(|b| lines.iter().rposition(|l| l == b)) {
+        lines.drain(..=i);
+    }
+    lines
 }
 
 /// ISO 8601 UTC with 100 ns digits, like PowerShell's (Get-Date).ToString('o').
@@ -435,17 +447,27 @@ mod tests {
         }
         std::fs::write(&path, &text).unwrap();
         assert_eq!(last_run(&path).unwrap()["n"], 999);
+        let before = last_line(&path);
         // What a new run appends, not an older line.
-        assert!(run_since(&path, 1000.0).is_none());
+        assert!(run_after(&path, before.as_deref()).is_none());
         let mut more = text.clone();
         more.push_str(&line(1000));
         // A line still being written does not count yet.
         more.push_str("{\"n\":10");
         std::fs::write(&path, &more).unwrap();
-        assert_eq!(run_since(&path, 1000.0).unwrap()["n"], 1000);
+        assert_eq!(run_after(&path, before.as_deref()).unwrap()["n"], 1000);
         // A run that started a new log (a new month) is found too.
         std::fs::write(&path, line(1001)).unwrap();
-        assert_eq!(run_since(&path, 1000.0).unwrap()["n"], 1001);
+        assert_eq!(run_after(&path, before.as_deref()).unwrap()["n"], 1001);
+        // Codex's case: the newest record is from an earlier run that set the clock back, so
+        // it "started" after this setup did. With no new line it is not taken for this run's.
+        let ahead = "{\"n\":3000,\"started_unix\":99999999999.5}\n";
+        std::fs::write(&path, text.clone() + ahead).unwrap();
+        let before = last_line(&path);
+        assert!(run_after(&path, before.as_deref()).is_none());
+        // An empty log before: the first line is the run's.
+        std::fs::write(&path, line(1)).unwrap();
+        assert_eq!(run_after(&path, None).unwrap()["n"], 1);
         std::fs::write(&path, &more).unwrap();
         assert_eq!(last_run(&path).unwrap()["n"], 1000);
         // A last record longer than the first window (many servers, many samples) is read

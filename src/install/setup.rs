@@ -13,8 +13,8 @@ use super::acl::{self, Checker, wide};
 use super::gui;
 use super::log::Log;
 use super::text::{
-    check_failure, check_summary, compact_timestamp, corrected, describe_run, run_since, sentence,
-    utc_task_boundary, utc_timestamp,
+    check_failure, check_summary, compact_timestamp, corrected, describe_run, last_line, run_after,
+    sentence, utc_task_boundary, utc_timestamp,
 };
 use super::{
     INTERVAL_VALUE, InstallOptions, Paths, REPOSITORY, UNINSTALL_HINT, UNINSTALL_KEY, fail_point,
@@ -324,12 +324,10 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
         "Running the first sync",
         "Running the first sync (this can take a few minutes)",
     );
-    // Only what this run appends counts: earlier lines may be there from an earlier install.
-    // Its record is the first one started from now on (less a second for rounding).
-    let since = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-        - 1.0;
+    // Only what this run appends counts: earlier lines may be there from an earlier install,
+    // and one from a run that set the clock back even "starts" after now. So the record is
+    // the first line after the log's last line now (see `run_after`).
+    let before = last_line(&p.log);
     let outcome = match fail_point("first-run") {
         // Stands in for a task whose program cannot be started (file not found).
         Err(_) => Ok(task::RunOutcome::Finished(0x8007_0002_u32 as i32)),
@@ -344,13 +342,13 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
         }
         Ok(task::RunOutcome::Finished(result)) => {
             log.detail(&format!("first run: LastTaskResult=0x{result:08X}"));
-            let mut record = run_since(&p.log, since);
+            let mut record = run_after(&p.log, before.as_deref());
             for _ in 0..10 {
                 if record.is_some() || matches!(result, 0..=5) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(1));
-                record = run_since(&p.log, since);
+                record = run_after(&p.log, before.as_deref());
             }
             match record {
                 Some(v) => {
