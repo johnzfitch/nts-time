@@ -179,17 +179,15 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
     // so servers that are down cost one timeout between them instead of one each. In two
     // phases, every key exchange before any timing, because key exchange can block the
     // thread the timing shares (see `nts::connect_server`).
-    let servers: Vec<ServerResult> = rt.block_on(async {
-        let connections = cfg
-            .servers
-            .iter()
-            .map(|(h, g)| connect_server(&ke, h, g, cfg.samples));
-        let connected = nts::join_in_order(connections, &mut |_, _| {}).await;
-        let sampling = connected
-            .into_iter()
-            .map(|(result, session)| sample_server(result, session));
-        nts::join_in_order(sampling, progress).await
-    });
+    let connections = cfg
+        .servers
+        .iter()
+        .map(|(h, g)| connect_server(&ke, h, g, cfg.samples));
+    let servers: Vec<ServerResult> = rt.block_on(nts::in_two_phases(
+        connections,
+        |(result, session)| sample_server(result, session),
+        progress,
+    ));
 
     let selection = select(&servers, cfg.min_agree);
     let (action, detail, code) = match selection.offset {

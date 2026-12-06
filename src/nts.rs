@@ -63,6 +63,33 @@ pub(crate) fn ntp_diff(a: u64, b: u64) -> f64 {
     a.wrapping_sub(b) as i64 as f64 / 4_294_967_296.0
 }
 
+/// The server's receive (T2) and transmit (T3) timestamps from an NTPv4 header of at least
+/// 48 bytes (RFC 5905, figure 8).
+fn server_times(header: &[u8]) -> (u64, u64) {
+    let at = |i: usize| u64::from_be_bytes(header[i..i + 8].try_into().expect("8 bytes"));
+    (at(32), at(40))
+}
+
+/// From the four timestamps of one exchange: T2, T3 and T4 in seconds after T1, then the
+/// clock offset and the round-trip delay (RFC 5905, 8).
+fn exchange_times(t1: u64, t2: u64, t3: u64, t4: u64) -> [f64; 5] {
+    let (t2_rel, t3_rel, t4_rel) = (ntp_diff(t2, t1), ntp_diff(t3, t1), ntp_diff(t4, t1));
+    let offset = (t2_rel + (t3_rel - t4_rel)) / 2.0;
+    let delay = t4_rel - (t3_rel - t2_rel);
+    [t2_rel, t3_rel, t4_rel, offset, delay]
+}
+
+/// Every server's `connect` (key exchange) finishes before any server's `sample` (timing)
+/// starts; within each phase they all run at once. See [`connect_server`] for why.
+pub(crate) async fn in_two_phases<C: Future, S: Future>(
+    connects: impl IntoIterator<Item = C>,
+    sample: impl FnMut(C::Output) -> S,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Vec<S::Output> {
+    let connected = join_in_order(connects, &mut |_, _| {}).await;
+    join_in_order(connected.into_iter().map(sample), progress).await
+}
+
 /// Runs every future concurrently on the current task and returns their outputs in the
 /// order given, whatever order they finish in. `progress(done, total)` is called as each one
 /// finishes. (A local stand-in for `futures::future::join_all`, without the dependency.)
@@ -319,13 +346,8 @@ pub(crate) async fn one_sample(
         }
         let (t1n, t1_unix_ns) = to_ntp(t1)?;
         let (t4n, _) = to_ntp(t4)?;
-        let t2 = u64::from_be_bytes(raw[32..40].try_into().expect("8 bytes"));
-        let t3 = u64::from_be_bytes(raw[40..48].try_into().expect("8 bytes"));
-        let t2_rel = ntp_diff(t2, t1n);
-        let t3_rel = ntp_diff(t3, t1n);
-        let t4_rel = ntp_diff(t4n, t1n);
-        let offset = (t2_rel + (t3_rel - t4_rel)) / 2.0;
-        let delay = t4_rel - (t3_rel - t2_rel);
+        let (t2, t3) = server_times(raw);
+        let [t2_rel, t3_rel, t4_rel, offset, delay] = exchange_times(t1n, t2, t3, t4n);
         let root_delay = resp.root_delay().to_seconds();
         let root_dispersion = resp.root_dispersion().to_seconds();
         if !(0.0..=2.0).contains(&delay) || t3_rel < t2_rel {
@@ -687,6 +709,64 @@ mod tests {
                 assert!(error.contains(expected), "{case}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn server_timestamps_are_read_and_combined_across_the_2036_rollover() {
+        // T1 a quarter second before NTP era 0 ends; T3 and T4 fall in era 1.
+        let t1: u64 = 0xFFFF_FFFF_C000_0000; // era end - 0.25 s
+        let t2: u64 = 0xFFFF_FFFF_E000_0000; // T1 + 0.125 s
+        let t3: u64 = 0x0000_0000_1000_0000; // T2 + 0.1875 s
+        let t4: u64 = 0x0000_0000_4000_0000; // T1 + 0.5 s
+        let mut header = [0u8; 48];
+        header[24..32].copy_from_slice(&0x1111_1111_1111_1111u64.to_be_bytes()); // origin
+        header[32..40].copy_from_slice(&t2.to_be_bytes());
+        header[40..48].copy_from_slice(&t3.to_be_bytes());
+        assert_eq!(server_times(&header), (t2, t3));
+        let [t2_rel, t3_rel, t4_rel, offset, delay] = exchange_times(t1, t2, t3, t4);
+        // All exact in binary: a wrong field or era changes them by far more than rounding.
+        assert_eq!([t2_rel, t3_rel, t4_rel], [0.125, 0.3125, 0.5]);
+        assert_eq!(offset, -0.03125);
+        assert_eq!(delay, 0.3125);
+    }
+
+    #[test]
+    fn every_key_exchange_finishes_before_any_server_is_timed() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Server 0 connects at once; server 1's key exchange blocks the thread, as Windows'
+        // certificate check can. Server 0 must not be timed until that is over.
+        let connects = [0u64, 1].map(|i| {
+            let events = &events;
+            async move {
+                tokio::task::yield_now().await;
+                if i == 1 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                events.borrow_mut().push(format!("connected {i}"));
+                i
+            }
+        });
+        let out = rt.block_on(in_two_phases(
+            connects,
+            |i| {
+                let events = &events;
+                async move {
+                    events.borrow_mut().push(format!("timing {i}"));
+                    i
+                }
+            },
+            &mut |_, _| {},
+        ));
+        assert_eq!(out, [0, 1]);
+        assert_eq!(
+            *events.borrow(),
+            ["connected 0", "connected 1", "timing 0", "timing 1"]
+        );
     }
 
     #[test]
