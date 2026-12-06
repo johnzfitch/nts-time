@@ -283,22 +283,31 @@ fn compress_one(jsonl: &Path) -> Result<(), String> {
         let jsonl = jsonl.to_path_buf();
         let zip = jsonl.with_extension("zip");
         let partial = with_suffix(&zip, ".partial");
+        let mut data = vec![];
+        open_input(&jsonl)
+            .and_then(|mut f| f.read_to_end(&mut data))
+            .map_err(|e| format!("{}: {e}", jsonl.display()))?;
+        let name = jsonl
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("runs.jsonl");
         // A .zip is only ever there complete (it is renamed into place after being
-        // flushed), so a .jsonl beside one was left by a run that stopped just before
-        // deleting it.
-        if !zip.exists() {
+        // flushed), so a .jsonl beside one that holds exactly it was left by a run that
+        // stopped just before deleting it. One the zip does not hold is some other file
+        // that only has the name (another log's, say): both are kept.
+        if zip.exists() {
+            if !zip_holds(&zip, name, &data) {
+                return Err(format!(
+                    "{} is not what {} holds: both kept",
+                    jsonl.display(),
+                    zip.display()
+                ));
+            }
+        } else {
             if partial.exists() {
                 std::fs::remove_file(&partial)
                     .map_err(|e| format!("{}: {e}", partial.display()))?;
             }
-            let mut data = vec![];
-            open_input(&jsonl)
-                .and_then(|mut f| f.read_to_end(&mut data))
-                .map_err(|e| format!("{}: {e}", jsonl.display()))?;
-            let name = jsonl
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("runs.jsonl");
             let modified = std::fs::metadata(&jsonl)
                 .and_then(|m| m.modified())
                 .unwrap_or_else(|_| SystemTime::now());
@@ -344,6 +353,26 @@ fn prune(dir: &Path, stem: &str, keep_bytes: u64) -> Result<(), String> {
 
 /// A zip archive holding one Deflate-compressed file (PKWARE APPNOTE 6.3, no ZIP64: the
 /// live log is closed off long before 4 GiB).
+/// Whether `zip`, as `zip_one` writes one, holds `data` under `name`: by the name, CRC-32 and
+/// length in its local header, without inflating it.
+fn zip_holds(zip: &Path, name: &str, data: &[u8]) -> bool {
+    let mut head = vec![];
+    if open_input(zip)
+        .and_then(|f| f.take(30 + name.len() as u64).read_to_end(&mut head))
+        .is_err()
+        || head.len() < 30 + name.len()
+    {
+        return false;
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes"));
+    u32_at(0) == 0x0403_4b50
+        && u32_at(14) == crc32(data)
+        && u64::from(u32_at(22)) == data.len() as u64
+        && usize::from(u16_at(26)) == name.len()
+        && &head[30..30 + name.len()] == name.as_bytes()
+}
+
 fn zip_one(name: &str, data: &[u8], modified: SystemTime) -> Result<Vec<u8>, String> {
     let too_big = || format!("{name} is too large for a zip without ZIP64");
     let size = u32::try_from(data.len()).map_err(|_| too_big())?;
@@ -578,6 +607,29 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_only_shares_an_archives_name_is_kept() {
+        // Codex's case without a lock to tell it by: office-2026-11.jsonl is someone's own
+        // log (an older nts-time wrote it), and office.jsonl closed off November already.
+        let dir = scratch("same-name");
+        let log = dir.join("office.jsonl");
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
+        log_run(&log, &record(DEC_1), at(DEC_1));
+        assert!(dir.join("office-2026-11.zip").exists(), "{:?}", names(&dir));
+        let other = dir.join("office-2026-11.jsonl");
+        let theirs = record(NOV_30 + 60) + "\n" + &record(NOV_30 + 120) + "\n";
+        std::fs::write(&other, &theirs).unwrap();
+        let problem = prepare(&log, at(DEC_1 + 60)).expect("reported");
+        assert!(problem.contains("both kept"), "{problem}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), theirs);
+        // A .jsonl the zip does hold (a run stopped before deleting it) still goes.
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, record(NOV_30) + "\n").unwrap();
+        assert_eq!(prepare(&log, at(DEC_1 + 120)), None);
+        assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn one_writer_of_a_log_at_a_time() {
         let dir = scratch("lock");
         let log = dir.join("runs.jsonl");
@@ -704,7 +756,8 @@ mod tests {
             record(NOV_30 - 80 * 86_400) + "\n",
         )
         .unwrap();
-        std::fs::write(dir.join("runs-2026-10.jsonl"), "ignored\n").unwrap();
+        // The original of a zip that was written: the same bytes (see zip_holds).
+        std::fs::write(dir.join("runs-2026-10.jsonl"), "kept\n").unwrap();
         std::fs::write(
             dir.join("runs-2026-10.zip"),
             zip_one("runs-2026-10.jsonl", b"kept\n", at(NOV_30)).unwrap(),
