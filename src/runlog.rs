@@ -175,13 +175,16 @@ fn free_name(dir: &Path, stem: &str, year: i64, month: u32) -> PathBuf {
             n => format!("{stem}-{year:04}-{month:02}-{n}"),
         })
         .map(|name| dir.join(name))
+        // Suffixes, not with_extension: a stem with a dot of its own (`nts.runs`) would have
+        // its last part taken for the extension and replaced, giving every candidate the same
+        // name and this search no end.
         .find(|base| {
-            !base.with_extension("jsonl").exists()
-                && !base.with_extension("zip").exists()
-                && !with_suffix(&base.with_extension("zip"), ".partial").exists()
+            !with_suffix(base, ".jsonl").exists()
+                && !with_suffix(base, ".zip").exists()
+                && !with_suffix(base, ".zip.partial").exists()
         })
+        .map(|base| with_suffix(&base, ".jsonl"))
         .expect("an unused name")
-        .with_extension("jsonl")
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -494,6 +497,33 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         out.stdout
+    }
+
+    #[test]
+    fn a_log_name_with_a_dot_in_its_stem_rotates_month_after_month() {
+        let dir = scratch("dotted");
+        let log = dir.join("nts.runs.jsonl");
+        std::fs::write(
+            &log,
+            record(NOV_30)
+                + "
+",
+        )
+        .unwrap();
+        assert_eq!(log_run(&log, &record(DEC_1), at(DEC_1)), None);
+        assert_eq!(names(&dir), ["nts.runs-2026-11.zip", "nts.runs.jsonl"]);
+        // The second rotation is the one that used to search for a free name forever.
+        let jan_1 = DEC_1 + 31 * 86_400;
+        assert_eq!(log_run(&log, &record(jan_1), at(jan_1)), None);
+        assert_eq!(
+            names(&dir),
+            [
+                "nts.runs-2026-11.zip",
+                "nts.runs-2026-12.zip",
+                "nts.runs.jsonl"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

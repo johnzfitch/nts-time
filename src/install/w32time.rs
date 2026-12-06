@@ -343,10 +343,15 @@ impl Service {
             return Ok(());
         }
         let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-        if unsafe { ControlService(self.service, SERVICE_CONTROL_STOP, &mut status) } == FALSE
-            && self.state()? != SERVICE_STOPPED
-        {
-            return Err(last_error("stop W32Time"));
+        if unsafe { ControlService(self.service, SERVICE_CONTROL_STOP, &mut status) } == FALSE {
+            // Read before `state` queries the service, which resets it on success.
+            let code = unsafe { GetLastError() };
+            if self.state()? != SERVICE_STOPPED {
+                return Err(format!(
+                    "stop W32Time: {}",
+                    std::io::Error::from_raw_os_error(code as i32)
+                ));
+            }
         }
         self.wait_for(SERVICE_STOPPED)
     }
