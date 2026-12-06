@@ -157,6 +157,7 @@ Each run is one shot: it queries every server, decides, corrects, and exits. The
 | `nts.meta.com` | Meta | anycast, stratum&nbsp;1 |
 | `ntp1.wiktel.com` | Wikstrom Telephone Company | US, stratum&nbsp;1 |
 | `time1.mbix.ca` | Manitoba Internet Exchange | Canada, stratum&nbsp;1 |
+| `time.internetuniverse.org` | internetuniverse.org | this project's own server, stratum&nbsp;4 |
 
 Sonic's `time.sonic.net` servers aren't included: they serve plain NTP only, with no NTS-KE on TCP&nbsp;4460. More NTS servers are listed at [jauderho/nts-servers](https://github.com/jauderho/nts-servers), which doesn't vouch for them, so check any you add.
 

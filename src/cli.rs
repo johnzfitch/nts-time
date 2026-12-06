@@ -13,6 +13,7 @@ pub(crate) const DEFAULT_SERVERS: &[(&str, &str)] = &[
     ("nts.meta.com", "meta"),
     ("ntp1.wiktel.com", "wiktel"),
     ("time1.mbix.ca", "mbix"),
+    ("time.internetuniverse.org", "internetuniverse"),
 ];
 
 pub(crate) struct Config {

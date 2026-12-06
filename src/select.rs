@@ -292,4 +292,21 @@ mod tests {
         assert_eq!(s.groups_agreeing, 2);
         assert_eq!(s.offset, None, "2 of 4 responders is not a majority");
     }
+
+    #[test]
+    fn servers_that_fail_do_not_count_against_the_majority() {
+        // Nine configured, six fail outright: the three that answer and agree still decide.
+        let mut r: Vec<ServerResult> = (0..6)
+            .map(|i| res(&format!("down{i}"), &format!("down{i}"), None, 0.0))
+            .collect();
+        r.push(res("a", "a", Some(0.010), 0.01));
+        r.push(res("b", "b", Some(0.011), 0.01));
+        r.push(res("c", "c", Some(0.009), 0.01));
+        let s = select(&r, 3);
+        assert_eq!(s.offset, Some(0.010));
+        assert_eq!(s.reason, "3 of 3 responding servers agree");
+        // One more failure leaves two operators, below --min-agree 3: refuse, don't guess.
+        r.pop();
+        assert_eq!(select(&r, 3).offset, None);
+    }
 }
