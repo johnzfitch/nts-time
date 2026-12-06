@@ -17,8 +17,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_SHARING_VIOLATION, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    OPEN_ALWAYS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, GetFileInformationByHandle, OPEN_ALWAYS,
 };
 
 use crate::install::acl::{Descriptor, wide};
@@ -92,7 +92,20 @@ pub(crate) fn hold(path: &Path, wait: Duration, sddl: &str) -> std::io::Result<A
             )
         };
         if handle != INVALID_HANDLE_VALUE {
-            return Ok(Acquired::Held(ClockLock(handle)));
+            let held = ClockLock(handle);
+            // Opened without following a link, so a link planted as the lock file would be
+            // held in its place: refuse it instead, as every other file nts-time opens does.
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(held.0, &mut info) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to use a link (reparse point) as a lock",
+                ));
+            }
+            return Ok(Acquired::Held(held));
         }
         match unsafe { GetLastError() } {
             ERROR_PATH_NOT_FOUND | ERROR_FILE_NOT_FOUND => return Ok(Acquired::NotInstalled),
@@ -114,16 +127,43 @@ pub(crate) fn acquire_for_clock_change(wait: Duration) -> Result<Acquired, Strin
     let paths = crate::install::Paths::new()
         .map_err(|e| format!("cannot find nts-time's data folder for {FILE_NAME}: {e}"))?;
     let dir = &paths.data_dir;
+    let checker = crate::install::acl::Checker::default();
     if !dir.exists() {
         // Unelevated, creating it would leave a folder owned by the user, which setup then
         // refuses; changing the clock needs elevation anyway.
         if !crate::install::os::is_elevated() {
             return Err(NEEDS_ADMIN.into());
         }
-        crate::install::acl::Checker::default()
-            .initialize_protected_directory(dir)
-            .map_err(|e| format!("cannot create {} for {FILE_NAME}: {e}", dir.display()))?;
+        // Another copy starting at the same moment may create it first: then it is checked
+        // below like any folder that was already there.
+        if let Err(e) = checker.initialize_protected_directory(dir)
+            && !dir.is_dir()
+        {
+            return Err(format!(
+                "cannot create {} for {FILE_NAME}: {e}",
+                dir.display()
+            ));
+        }
     }
+    acquire_trusted(dir, wait, &checker)
+}
+
+/// `acquire` in a folder that must be trusted first, and its lock file too (see below).
+fn acquire_trusted(
+    dir: &Path,
+    wait: Duration,
+    checker: &crate::install::acl::Checker,
+) -> Result<Acquired, String> {
+    // Never adopt a folder or a lock file someone else could have made. Before nts-time is
+    // installed any user can create %ProgramData%\nts-time, as a folder of their own or a
+    // junction to somewhere else, and plant a lock file in it to hold open or swap. Setup
+    // refuses those, and so does this: no link on the way, owned by SYSTEM or
+    // Administrators, writable by nobody else. (Checking reads the security only, which a
+    // run holding the lock does not prevent.)
+    checker
+        .assert_trusted_item(dir, true)
+        .and_then(|()| checker.assert_trusted_item(&dir.join(FILE_NAME), false))
+        .map_err(|e| format!("not using {FILE_NAME}: {e}"))?;
     match acquire(dir, wait)? {
         Acquired::NotInstalled => Err(format!(
             "{} disappeared before {FILE_NAME} could be created in it",
@@ -154,6 +194,42 @@ mod tests {
             .filter_map(|a| a.sid)
             .collect();
         assert_eq!(sids, ["S-1-5-18", "S-1-5-32-544"]);
+    }
+
+    #[test]
+    fn a_folder_or_lock_file_someone_else_made_is_not_used() {
+        // A temp folder: owned by this user, or writable by it when the test runs elevated,
+        // as one a standard user made before nts-time was installed would be.
+        let dir = std::env::temp_dir().join(format!("nts-time-untrusted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let checker = crate::install::acl::Checker::default();
+        let error = acquire_trusted(&dir, Duration::ZERO, &checker)
+            .err()
+            .expect("used a folder another user could have made");
+        assert!(error.contains("not using clock.lock"), "{error}");
+        assert!(!dir.join(FILE_NAME).exists(), "created a lock in it anyway");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_planted_as_the_lock_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("nts-time-lock-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.join(FILE_NAME);
+        // Symbolic links need elevation or Developer Mode; CI has both.
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("skipped: cannot create a symbolic link here");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        const SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
+        let error = hold(&link, Duration::ZERO, SDDL)
+            .err()
+            .expect("held a link as the lock");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

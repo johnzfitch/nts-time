@@ -323,7 +323,7 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $dataDir 'clock.lock')) 'a never-installed --apply took no clock lock'
     $dirAcl = Get-Acl -LiteralPath $dataDir
     Assert-True $dirAcl.AreAccessRulesProtected 'the data folder a never-installed run created must not inherit'
-    $owner = (New-Object Security.Principal.NTAccount $dirAcl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+    $owner = $dirAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     Assert-True ($owner -eq 'S-1-5-32-544') "the data folder a never-installed run created is owned by $owner"
 } finally {
     Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue

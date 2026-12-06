@@ -154,8 +154,8 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         .as_secs_f64();
 
     // Held until the run is logged: from before `prepare`, which would cancel another run's
-    // slew, through the measurement, which another run's slew would spoil, to the log line,
-    // which two runs must not append and rotate at once.
+    // slew, through the measurement, which another run's slew would spoil. (The log has its
+    // own lock, `runlog::lock`, taken after this one: always in that order.)
     let _lock = if cfg.apply {
         match clocklock::acquire_for_clock_change(clocklock::WAIT)? {
             clocklock::Acquired::Busy => return Ok(skipped(cfg, started)),
