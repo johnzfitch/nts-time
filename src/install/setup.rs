@@ -459,8 +459,22 @@ pub(super) fn wait_for_current_run(log: &mut Log) -> Result<(), String> {
     if task::state()? == Some(task::RUNNING) {
         return Err("the running sync did not stop; try again in a few minutes".into());
     }
-    match crate::clock::prepare() {
-        Ok(()) => log.end("stopped it and reset the clock rate"),
+    // The stopped run may have left a slew going: undo it, but only holding the clock lock,
+    // as every run does (see `crate::clocklock`), or this could cancel the slew of a copy
+    // run by hand meanwhile.
+    use crate::clocklock::{Acquired, WAIT, acquire_for_clock_change};
+    match acquire_for_clock_change(WAIT) {
+        Ok(Acquired::Busy) => log.warn(
+            "stopped it; another nts-time run is changing the clock, so the clock rate is left to it",
+        ),
+        Ok(held) => {
+            let reset = crate::clock::prepare();
+            drop(held);
+            match reset {
+                Ok(()) => log.end("stopped it and reset the clock rate"),
+                Err(e) => log.warn(&format!("stopped it; could not reset the clock rate ({e})")),
+            }
+        }
         Err(e) => log.warn(&format!("stopped it; could not reset the clock rate ({e})")),
     }
     Ok(())
