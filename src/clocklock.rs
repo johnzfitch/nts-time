@@ -160,10 +160,18 @@ fn acquire_trusted(
     // refuses those, and so does this: no link on the way, owned by SYSTEM or
     // Administrators, writable by nobody else. (Checking reads the security only, which a
     // run holding the lock does not prevent.)
+    // And a lock file that others may open at all is not one either: holding it open, even
+    // for reading only, would keep every run out. Checked by path before opening it, so such
+    // a file is reported as what it is, never as a run that is always busy.
+    let lock = dir.join(FILE_NAME);
     checker
         .assert_trusted_item(dir, true)
-        .and_then(|()| checker.assert_trusted_item(&dir.join(FILE_NAME), false))
-        .map_err(|e| format!("not using {FILE_NAME}: {e}"))?;
+        .and_then(|()| checker.assert_trusted_item(&lock, false))
+        .and_then(|()| match crate::install::acl::security_of(&lock)? {
+            Some(info) => only_trusted_may_open(&info, &checker.trusted),
+            None => Ok(()),
+        })
+        .map_err(|e| format!("not using {}: {e}", lock.display()))?;
     match acquire(dir, wait)? {
         Acquired::NotInstalled => Err(format!(
             "{} disappeared before {FILE_NAME} could be created in it",
@@ -171,6 +179,30 @@ fn acquire_trusted(
         )),
         held_or_busy => Ok(held_or_busy),
     }
+}
+
+/// Whether a lock file's DACL lets only trusted accounts open it, in any way. Allow entries
+/// for anyone else, or of kinds whose account cannot be read, or no DACL at all, are refused;
+/// deny entries narrow access and are fine.
+fn only_trusted_may_open(
+    info: &crate::install::acl::SecurityInfo,
+    trusted: &[String],
+) -> Result<(), String> {
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    let Some(dacl) = &info.dacl else {
+        return Err("it has no access list, so anyone may open it".into());
+    };
+    for ace in dacl {
+        if ace.kind == ACCESS_DENIED_ACE_TYPE {
+            continue;
+        }
+        match &ace.sid {
+            Some(sid) if trusted.iter().any(|t| t == sid) => {}
+            Some(sid) => return Err(format!("{sid} may open it; delete it so it is made again")),
+            None => return Err("it has an access entry nts-time cannot check".into()),
+        }
+    }
+    Ok(())
 }
 
 const NEEDS_ADMIN: &str = "changing the clock needs an administrator prompt";
@@ -206,9 +238,29 @@ mod tests {
         let error = acquire_trusted(&dir, Duration::ZERO, &checker)
             .err()
             .expect("used a folder another user could have made");
-        assert!(error.contains("not using clock.lock"), "{error}");
+        assert!(
+            error.contains("not using ") && error.contains("clock.lock"),
+            "{error}"
+        );
         assert!(!dir.join(FILE_NAME).exists(), "created a lock in it anyway");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_file_others_may_open_at_all_is_refused() {
+        let trusted = crate::install::acl::Checker::default().trusted;
+        let check = |sddl: &str| {
+            let info = Descriptor::from_sddl(sddl).unwrap().info().unwrap();
+            only_trusted_may_open(&info, &trusted)
+        };
+        assert!(check(&format!("O:SY{SDDL}")).is_ok());
+        // Codex's case: Users may read it, so any of them could hold it open.
+        let error = check("O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)").unwrap_err();
+        assert!(error.contains("S-1-5-32-545"), "{error}");
+        assert!(check("O:SYD:P(A;;FA;;;SY)(A;;GR;;;WD)").is_err());
+        assert!(check("O:SYD:P(A;;FA;;;SY)(A;;FA;;;OW)").is_err());
+        assert!(check("O:SYD:P(D;;FA;;;BU)(A;;FA;;;SY)").is_ok());
+        assert!(check("O:SY").is_err(), "a NULL DACL lets anyone open it");
     }
 
     #[test]
