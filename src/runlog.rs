@@ -506,8 +506,8 @@ mod tests {
         let error = second.err().expect("a second writer got the lock");
         assert!(error.contains("busy"), "{error}");
         assert!(started.elapsed() >= Duration::from_millis(300));
-        // Not readable by other users, unlike the folder it sits in: nothing inherited. Tests
-        // run unelevated, so the owner is in it too.
+        // Not readable by other users, unlike the folder it sits in: nothing inherited. The
+        // owner is in it only when unelevated (tests run both ways: CI is elevated).
         let info = crate::install::acl::security_of(&dir.join("runs.jsonl.lock"))
             .unwrap()
             .unwrap();
@@ -518,7 +518,11 @@ mod tests {
             .into_iter()
             .filter_map(|a| a.sid)
             .collect();
-        assert_eq!(sids, ["S-1-5-18", "S-1-5-32-544", "S-1-3-4"]);
+        let mut expected = vec!["S-1-5-18", "S-1-5-32-544"];
+        if !crate::install::os::is_elevated() {
+            expected.push("S-1-3-4");
+        }
+        assert_eq!(sids, expected);
         drop(first);
         let again = lock(&log, Duration::ZERO).unwrap();
         // Rotation never takes the lock file for a log or an archive.
