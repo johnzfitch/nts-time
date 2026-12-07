@@ -206,7 +206,15 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         Some(o) if !cfg.apply => (format!("dry run: would correct {o:+.6} s"), None, 0),
         Some(o) => match clock::correct(o, cfg.step_threshold, cfg.max_slew_ppm, cfg.max_offset) {
             Ok(rep) => (rep.summary(), Some(rep), 0),
-            Err(e) => (format!("failed: {e}"), None, 1),
+            // What the clock went through before it stopped stays on record.
+            Err(f) => {
+                let done = f.done.as_ref().map(|d| format!(" ({})", d.summary()));
+                (
+                    format!("failed: {}{}", f.reason, done.unwrap_or_default()),
+                    f.done,
+                    1,
+                )
+            }
         },
     };
 

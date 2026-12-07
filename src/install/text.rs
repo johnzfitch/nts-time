@@ -137,7 +137,9 @@ pub(super) fn check_failure(run: &crate::Run, code: i32, max_offset: f64) -> Str
 /// One line of runs.jsonl in words, such as "clock corrected by 6.9 ms, gradually over 14 s".
 /// Whether the run set the clock (or found it accurate), rather than refusing to.
 pub(super) fn corrected(v: &serde_json::Value) -> bool {
-    v["action_detail"]["kind"].is_string()
+    v["action_detail"]["kind"]
+        .as_str()
+        .is_some_and(|k| k != "slew-then-stopped")
 }
 
 pub(super) fn describe_run(v: &serde_json::Value) -> String {
@@ -147,8 +149,14 @@ pub(super) fn describe_run(v: &serde_json::Value) -> String {
     match detail["kind"].as_str() {
         Some("step") => format!("clock corrected by {} (set directly)", amount(requested)),
         Some("slew-failed-then-step") => format!(
-            "clock corrected by {} (set directly after the gradual correction misbehaved)",
+            "clock corrected by {} (set directly: the gradual correction did not move it as asked)",
             amount(requested)
+        ),
+        Some("slew-then-stopped") => format!(
+            "clock corrected only partly, by {} of {}: {}",
+            amount(detail["achieved"].as_f64().unwrap_or(0.0)),
+            amount(requested),
+            crate::printable(action.strip_prefix("failed: ").unwrap_or(action))
         ),
         Some(_) if requested.abs() < ACCURATE => {
             "clock already matched the time servers; nothing to correct".into()
@@ -367,6 +375,18 @@ mod tests {
         let refused = serde_json::json!({"action": "refused: no agreement", "action_detail": null});
         assert!(
             describe_run(&refused).starts_with("not corrected, the time servers did not agree")
+        );
+        // A slew that moved the clock and then stopped: on record, and not "corrected".
+        let stopped = serde_json::json!({
+            "action": "failed: after the slew the clock is still off by -2.000000 s, over --max-offset 1",
+            "action_detail": {"kind": "slew-then-stopped", "requested": 0.006, "achieved": 0.002}
+        });
+        assert!(!corrected(&stopped));
+        assert!(corrected(&step));
+        let said = describe_run(&stopped);
+        assert!(
+            said.starts_with("clock corrected only partly, by 2.0 ms of 6.0 ms: after the slew"),
+            "{said}"
         );
 
         let now = SystemTime::now()
