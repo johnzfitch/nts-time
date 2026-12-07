@@ -1000,48 +1000,48 @@ mod tests {
 
     #[test]
     fn a_key_exchange_that_blocks_its_thread_holds_up_no_other_server() {
-        use std::sync::Mutex;
+        use std::sync::{Mutex, mpsc};
         let rt = own_runtime();
         let events = Mutex::new(vec![]);
-        let start = Instant::now();
-        // Server 0's key exchange blocks its thread for 400 ms, as Windows' certificate check
-        // can; server 1's is under way meanwhile, with a 200 ms timeout that must not run
-        // out on that account, and is done long before. Neither is timed until both are.
+        let (done, until_done) = mpsc::channel::<()>();
+        let until_done = Mutex::new(until_done);
+        // Server 0's key exchange blocks its thread, as Windows' certificate check can, until
+        // server 1's is over: that can only happen while server 1's runs elsewhere, with its
+        // timeout running as it should. (One after the other, server 0 would wait out its 5 s
+        // and fail.) Neither is timed until both are done.
         let connects = [0u64, 1].map(|i| {
-            let events = &events;
+            let (events, done, until_done) = (&events, &done, &until_done);
             move || {
-                on_own_runtime(async {
-                    if i == 0 {
-                        std::thread::sleep(Duration::from_millis(400));
-                    }
-                    let quick = tokio::time::sleep(Duration::from_millis(20));
-                    let in_time = timeout(Duration::from_millis(200), quick).await.is_ok();
+                on_own_runtime(async move {
+                    let ok = if i == 0 {
+                        let waited = until_done.lock().unwrap();
+                        waited.recv_timeout(Duration::from_secs(5)).is_ok()
+                    } else {
+                        let quick = tokio::time::sleep(Duration::from_millis(20));
+                        let in_time = timeout(Duration::from_secs(2), quick).await.is_ok();
+                        done.send(()).unwrap();
+                        in_time
+                    };
                     events.lock().unwrap().push(format!("connected {i}"));
-                    (i, in_time, start.elapsed())
+                    (i, ok)
                 })
             }
         });
         let out = in_two_phases(
             &rt,
             connects,
-            |(i, in_time, at)| {
+            |(i, ok)| {
                 let events = &events;
                 async move {
                     events.lock().unwrap().push(format!("timing {i}"));
-                    (i, in_time, at)
+                    (i, ok)
                 }
             },
             &mut |_, _| {},
         );
-        assert!(out[0].1 && out[1].1, "a timeout ran out: {out:?}");
-        assert!(
-            out[1].2 < Duration::from_millis(300),
-            "server 1 waited: {out:?}"
-        );
-        assert_eq!(
-            *events.lock().unwrap(),
-            ["connected 1", "connected 0", "timing 0", "timing 1"]
-        );
+        assert_eq!(out, [(0, true), (1, true)]);
+        let events = events.lock().unwrap();
+        assert_eq!(&events[2..], ["timing 0", "timing 1"]);
     }
 
     #[test]

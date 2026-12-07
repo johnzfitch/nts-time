@@ -743,6 +743,7 @@ mod tests {
         assert_eq!(lock_sddl(&junction, Some(&dir)), Some(LOCK_SDDL));
         assert_eq!(lock_sddl(junction.parent().unwrap(), Some(&dir)), None);
         std::fs::remove_dir(&junction).unwrap();
+        let _ = std::fs::remove_dir_all(junction.parent().unwrap());
         drop(first);
         let again = lock(&log, Duration::ZERO).unwrap();
         // Rotation never takes the lock file for a log or an archive.
