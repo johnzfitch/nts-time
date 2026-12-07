@@ -21,6 +21,10 @@ pub(super) fn sentence(e: &str) -> String {
 /// "8 of 8 agree, to within ±3.1 ms", from a run record.
 pub(super) fn servers_summary(v: &serde_json::Value) -> Option<String> {
     let servers = v["servers"].as_array()?;
+    // A run that stopped before asking any (see the run's action): nothing to say about them.
+    if servers.is_empty() {
+        return None;
+    }
     let responded = servers.iter().filter(|s| !s["best"].is_null()).count();
     let agree = v["selection"]["truechimers"].as_array().map_or(0, Vec::len);
     if responded == 0 {
@@ -73,6 +77,12 @@ pub(super) fn amount(seconds: f64) -> String {
     } else {
         format!("{:.1} days", a / 86_400.0)
     }
+}
+
+/// `amount` with its sign: "+6.0 ms", "-2.0 s".
+fn signed(seconds: f64) -> String {
+    let sign = if seconds < 0.0 { '-' } else { '+' };
+    format!("{sign}{}", amount(seconds))
 }
 
 /// `offset` is the correction the servers ask for: negative means the clock is ahead.
@@ -152,10 +162,12 @@ pub(super) fn describe_run(v: &serde_json::Value) -> String {
             "clock corrected by {} (set directly: the gradual correction did not move it as asked)",
             amount(requested)
         ),
+        // Not "corrected partly": the clock may have moved the other way, or by far more
+        // than asked, when something else moved it.
         Some("slew-then-stopped") => format!(
-            "clock corrected only partly, by {} of {}: {}",
-            amount(detail["achieved"].as_f64().unwrap_or(0.0)),
-            amount(requested),
+            "not corrected: a gradual correction of {} stopped after the clock moved {}: {}",
+            signed(requested),
+            signed(detail["achieved"].as_f64().unwrap_or(0.0)),
             crate::printable(action.strip_prefix("failed: ").unwrap_or(action))
         ),
         Some(_) if requested.abs() < ACCURATE => {
@@ -384,8 +396,18 @@ mod tests {
         assert!(!corrected(&stopped));
         assert!(corrected(&step));
         let said = describe_run(&stopped);
+        assert_eq!(
+            said,
+            "not corrected: a gradual correction of +6.0 ms stopped after the clock moved +2.0 ms: after the slew the clock is still off by -2.000000 s, over --max-offset 1"
+        );
+        // The other way, by far more: said as it is, with signs, never as a part done.
+        let jumped = serde_json::json!({
+            "action": "failed: the clock moved +3600.001000 s during a slew that could move it 0.001000 s: something else moved it",
+            "action_detail": {"kind": "slew-then-stopped", "requested": 0.001, "achieved": 3600.001}
+        });
+        let said = describe_run(&jumped);
         assert!(
-            said.starts_with("clock corrected only partly, by 2.0 ms of 6.0 ms: after the slew"),
+            said.starts_with("not corrected: a gradual correction of +1.0 ms stopped after the clock moved +60 min:"),
             "{said}"
         );
 
@@ -452,6 +474,8 @@ mod tests {
             servers_summary(&run(&[false, false], 0)).unwrap(),
             "none answered"
         );
+        // A run that stopped before asking any server: no row at all, never "none answered".
+        assert_eq!(servers_summary(&run(&[], 0)), None);
         let mut agreed = run(&[true; 8], 8);
         agreed["selection"]["offset"] = serde_json::json!(-0.004);
         agreed["selection"]["interval"] = serde_json::json!([-0.010, 0.002]);

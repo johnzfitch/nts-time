@@ -53,12 +53,14 @@ impl ActionReport {
                 "WARNING the slew misbehaved; stepped the remainder: total {:+.6} s requested, {:+.6} s measured",
                 self.requested, self.achieved
             ),
+            // The clock may have moved the other way, or by far more than asked, when
+            // something else moved it: said as measured, not as part of the correction.
             "slew-then-stopped" => format!(
-                "slewed clock by {:+.6} s over {:.1} s at {:.1} ppm, then stopped short of the {:+.6} s requested",
-                self.achieved,
+                "slewed toward {:+.6} s for {:.1} s at {:.1} ppm, during which the clock moved {:+.6} s; stopped there",
+                self.requested,
                 self.slew_seconds.unwrap_or(0.0),
                 self.slew_ppm.unwrap_or(0.0),
-                self.requested
+                self.achieved
             ),
             _ => format!(
                 "slewed clock by {:+.6} s over {:.1} s at {:.1} ppm (measured {:+.6} s)",
