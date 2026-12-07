@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "nts-time"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "embed-resource",
  "miniz_oxide",
