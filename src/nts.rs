@@ -86,14 +86,42 @@ fn exchange_times(t1: u64, t2: u64, t3: u64, t4: u64) -> [f64; 5] {
 }
 
 /// Every server's `connect` (key exchange) finishes before any server's `sample` (timing)
-/// starts; within each phase they all run at once. See [`connect_server`] for why.
-pub(crate) async fn in_two_phases<C: Future, S: Future>(
-    connects: impl IntoIterator<Item = C>,
-    sample: impl FnMut(C::Output) -> S,
+/// starts; within each phase they all run at once. Each `connect` runs on a thread of its
+/// own, with a runtime of its own (`own_runtime`), so one that blocks its thread delays no
+/// other server's and runs down no other server's timeouts; the samples then share `rt`.
+/// See [`connect_server`] for why.
+pub(crate) fn in_two_phases<T: Send, S: Future>(
+    rt: &tokio::runtime::Runtime,
+    connects: impl IntoIterator<Item = impl FnOnce() -> T + Send>,
+    sample: impl FnMut(T) -> S,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<S::Output> {
-    let connected = join_in_order(connects, &mut |_, _| {}).await;
-    join_in_order(connected.into_iter().map(sample), progress).await
+    let connected: Vec<T> = std::thread::scope(|scope| {
+        let threads: Vec<_> = connects.into_iter().map(|c| scope.spawn(c)).collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    rt.block_on(join_in_order(connected.into_iter().map(sample), progress))
+}
+
+/// A runtime for one thread.
+pub(crate) fn own_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+/// `f` on a runtime of its own, as phase one runs each server (see `in_two_phases`). The
+/// runtime is let go without waiting for work it handed to its blocking pool: a name lookup
+/// that hangs past its timeout must not hold every server out of phase two.
+pub(crate) fn on_own_runtime<F: Future>(f: F) -> F::Output {
+    let rt = own_runtime();
+    let out = rt.block_on(f);
+    rt.shutdown_background();
+    out
 }
 
 /// Runs every future concurrently on the current task and returns their outputs in the
@@ -135,8 +163,9 @@ pub(crate) struct Session {
     samples: usize,
     c2s: Box<dyn Cipher>,
     s2c: Box<dyn Cipher>,
-    /// Connected to `addr`, one of the NTP server's addresses.
-    sock: UdpSocket,
+    /// Connected to `addr`, one of the NTP server's addresses. A plain socket, as phase one
+    /// runs on a runtime of its own: phase two's runtime takes it over (`UdpSocket::from_std`).
+    sock: std::net::UdpSocket,
     addr: SocketAddr,
     /// The server's other addresses, in the resolver's order, not tried yet.
     others: Vec<SocketAddr>,
@@ -177,20 +206,25 @@ fn alternate_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-/// A UDP socket connected to `addr`.
-async fn connect_udp(addr: SocketAddr) -> Result<UdpSocket, String> {
+/// A nonblocking UDP socket connected to `addr`, for any runtime to take over. (Connecting a
+/// UDP socket sends nothing, so it never waits.)
+fn connect_udp(addr: SocketAddr) -> Result<std::net::UdpSocket, String> {
     let bind = if addr.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
-    let sock = UdpSocket::bind(bind)
-        .await
-        .map_err(|e| format!("bind for {addr}: {e}"))?;
+    let sock = std::net::UdpSocket::bind(bind).map_err(|e| format!("bind for {addr}: {e}"))?;
     sock.connect(addr)
-        .await
         .map_err(|e| format!("connect udp {addr}: {e}"))?;
+    sock.set_nonblocking(true)
+        .map_err(|e| format!("udp {addr}: {e}"))?;
     Ok(sock)
+}
+
+/// `sock` on the runtime this runs on.
+fn on_this_runtime(sock: std::net::UdpSocket, addr: SocketAddr) -> Result<UdpSocket, String> {
+    UdpSocket::from_std(sock).map_err(|e| format!("udp {addr}: {e}"))
 }
 
 /// Phase one for a server: NTS key exchange, resolving the NTP address and connecting the
@@ -200,8 +234,9 @@ async fn connect_udp(addr: SocketAddr) -> Result<UdpSocket, String> {
 /// certificate check (`CertGetCertificateChain`, which may fetch revocation data for up to
 /// 10 s) and the TLS handshake's own computation block the thread. Every server shares one
 /// thread, so a block during another server's exchange would delay reading its reply and
-/// add to its measured delay. `main` therefore finishes every key exchange before any
-/// server is timed.
+/// add to its measured delay, and would run down its timeouts. So each server's key exchange
+/// has a thread of its own, and every one finishes before any server is timed (see
+/// `in_two_phases`).
 pub(crate) async fn connect_server(
     ke: &KeyExchangeClient,
     host: &str,
@@ -238,12 +273,19 @@ pub(crate) async fn sample_server(mut r: ServerResult, session: Option<Session>)
             samples,
             c2s,
             s2c,
-            mut sock,
+            sock,
             mut addr,
             others,
             name,
             reply_timeout,
         } = session;
+        let mut sock = match on_this_runtime(sock, addr) {
+            Ok(s) => s,
+            Err(e) => {
+                r.error = Some(e);
+                return r;
+            }
+        };
         let c2s: Option<&dyn Cipher> = Some(c2s.as_ref());
         let s2c: Option<&dyn Cipher> = Some(s2c.as_ref());
         let mut others = others.into_iter();
@@ -266,7 +308,7 @@ pub(crate) async fn sample_server(mut r: ServerResult, session: Option<Session>)
                     let mut moved = false;
                     if r.samples.is_empty() && unanswered(&e) && switched < MORE_ADDRESSES {
                         for next in others.by_ref() {
-                            match connect_udp(next).await {
+                            match connect_udp(next).and_then(|s| on_this_runtime(s, next)) {
                                 Ok(s) => {
                                     (sock, addr) = (s, next);
                                     moved = true;
@@ -347,7 +389,7 @@ async fn key_exchange(
     let mut addrs = alternate_families(addrs).into_iter();
     let mut problems = vec![];
     for addr in addrs.by_ref() {
-        match connect_udp(addr).await {
+        match connect_udp(addr) {
             Ok(sock) => {
                 r.ntp_server = Some(format!("{name} ({addr})"));
                 r.address_errors = problems;
@@ -602,7 +644,7 @@ mod tests {
             samples: 2,
             c2s: keys.c2s,
             s2c: keys.s2c,
-            sock: connect_udp(first).await.unwrap(),
+            sock: connect_udp(first).unwrap(),
             addr: first,
             // Windows will not connect a socket to 0.0.0.0: no request goes there, so no sample.
             others: vec!["0.0.0.0:123".parse().unwrap(), second],
@@ -957,41 +999,48 @@ mod tests {
     }
 
     #[test]
-    fn every_key_exchange_finishes_before_any_server_is_timed() {
-        use std::cell::RefCell;
-        let events = RefCell::new(Vec::new());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        // Server 0 connects at once; server 1's key exchange blocks the thread, as Windows'
-        // certificate check can. Server 0 must not be timed until that is over.
+    fn a_key_exchange_that_blocks_its_thread_holds_up_no_other_server() {
+        use std::sync::Mutex;
+        let rt = own_runtime();
+        let events = Mutex::new(vec![]);
+        let start = Instant::now();
+        // Server 0's key exchange blocks its thread for 400 ms, as Windows' certificate check
+        // can; server 1's is under way meanwhile, with a 200 ms timeout that must not run
+        // out on that account, and is done long before. Neither is timed until both are.
         let connects = [0u64, 1].map(|i| {
             let events = &events;
-            async move {
-                tokio::task::yield_now().await;
-                if i == 1 {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                events.borrow_mut().push(format!("connected {i}"));
-                i
+            move || {
+                on_own_runtime(async {
+                    if i == 0 {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let quick = tokio::time::sleep(Duration::from_millis(20));
+                    let in_time = timeout(Duration::from_millis(200), quick).await.is_ok();
+                    events.lock().unwrap().push(format!("connected {i}"));
+                    (i, in_time, start.elapsed())
+                })
             }
         });
-        let out = rt.block_on(in_two_phases(
+        let out = in_two_phases(
+            &rt,
             connects,
-            |i| {
+            |(i, in_time, at)| {
                 let events = &events;
                 async move {
-                    events.borrow_mut().push(format!("timing {i}"));
-                    i
+                    events.lock().unwrap().push(format!("timing {i}"));
+                    (i, in_time, at)
                 }
             },
             &mut |_, _| {},
-        ));
-        assert_eq!(out, [0, 1]);
+        );
+        assert!(out[0].1 && out[1].1, "a timeout ran out: {out:?}");
+        assert!(
+            out[1].2 < Duration::from_millis(300),
+            "server 1 waited: {out:?}"
+        );
         assert_eq!(
-            *events.borrow(),
-            ["connected 0", "connected 1", "timing 0", "timing 1"]
+            *events.lock().unwrap(),
+            ["connected 1", "connected 0", "timing 0", "timing 1"]
         );
     }
 

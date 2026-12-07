@@ -173,24 +173,23 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
         clock::prepare()?;
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    let rt = nts::own_runtime();
     let ke = KeyExchangeClient::new(&NtsClientConfig::default()).expect("NTS-KE client");
     // All servers at once: a run takes as long as the slowest server, not the sum of them,
     // so servers that are down cost one timeout between them instead of one each. In two
-    // phases, every key exchange before any timing, because key exchange can block the
-    // thread the timing shares (see `nts::connect_server`).
+    // phases, every key exchange (each on a thread of its own) before any timing, because
+    // key exchange can block its thread (see `nts::connect_server`).
+    let ke = &ke;
     let connections = cfg
         .servers
         .iter()
-        .map(|(h, g)| connect_server(&ke, h, g, cfg.samples));
-    let servers: Vec<ServerResult> = rt.block_on(nts::in_two_phases(
+        .map(|(h, g)| move || nts::on_own_runtime(connect_server(ke, h, g, cfg.samples)));
+    let servers: Vec<ServerResult> = nts::in_two_phases(
+        &rt,
         connections,
         |(result, session)| sample_server(result, session),
         progress,
-    ));
+    );
 
     let selection = select(&servers, cfg.min_agree);
     let (action, detail, code) = match selection.offset {
