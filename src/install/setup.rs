@@ -493,9 +493,11 @@ pub(super) fn wait_for_current_run(log: &mut Log) -> Result<(), String> {
     }
     // The stopped run may have left a slew going: undo it, but only holding the clock lock,
     // as every run does (see `crate::clocklock`), or this could cancel the slew of a copy
-    // run by hand meanwhile.
-    use crate::clocklock::{Acquired, WAIT, acquire_for_clock_change};
-    match acquire_for_clock_change(WAIT) {
+    // run by hand meanwhile. Without a data folder there is no lock to take, and no run that
+    // could hold one (each makes the folder first): reset then, without making the folder,
+    // which an uninstall would otherwise leave behind.
+    use crate::clocklock::{Acquired, WAIT, acquire_if_installed};
+    match acquire_if_installed(WAIT) {
         Ok(Acquired::Busy) => log.warn(
             "stopped it; another nts-time run is changing the clock, so the clock rate is left to it",
         ),

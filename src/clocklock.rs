@@ -130,6 +130,17 @@ pub(crate) fn hold(path: &Path, wait: Duration, sddl: Option<&str>) -> std::io::
 /// is created first, exactly as setup creates it (and as it stays after an uninstall).
 /// Without a lock the run does not go ahead.
 pub(crate) fn acquire_for_clock_change(wait: Duration) -> Result<Acquired, String> {
+    acquire_in_data_folder(wait, true)
+}
+
+/// As [`acquire_for_clock_change`], for setup and uninstall: a missing data folder is left
+/// missing (`NotInstalled`), never made only to hold a lock in. No run of nts-time can be
+/// changing the clock then, as every one makes the folder first.
+pub(crate) fn acquire_if_installed(wait: Duration) -> Result<Acquired, String> {
+    acquire_in_data_folder(wait, false)
+}
+
+fn acquire_in_data_folder(wait: Duration, create: bool) -> Result<Acquired, String> {
     // Changing the clock needs elevation, and so does everything below: unelevated, creating
     // the folder would leave one owned by the user, which setup then refuses, and an
     // installed lock file is for administrators only, so even checking it would end in a
@@ -142,6 +153,9 @@ pub(crate) fn acquire_for_clock_change(wait: Duration) -> Result<Acquired, Strin
     let dir = &paths.data_dir;
     let checker = crate::install::acl::Checker::default();
     if !dir.exists() {
+        if !create {
+            return Ok(Acquired::NotInstalled);
+        }
         // Another copy starting at the same moment may create it first: then it is checked
         // below like any folder that was already there.
         if let Err(e) = checker.initialize_protected_directory(dir)
