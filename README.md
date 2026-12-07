@@ -8,7 +8,7 @@ nts-time
 [![CI][ci-badge]][ci] [![Release][release-badge]][releases] [![License][license-badge]](#license)
 
 > [!NOTE]
-> Windows' built-in time service (W32Time) has no NTS support, and the well-known NTS clients (chrony, NTPsec, ntpd-rs) don't run on Windows. nts-time fills that gap with one small `.exe` and a scheduled task. The `.exe` installs itself: no background service, no driver, no installer framework.
+> Windows' built-in time service (W32Time) has no NTS support, and the well-known NTS clients (chrony, NTPsec, and Statime, formerly ntpd-rs) don't run on Windows. nts-time fills that gap with one small `.exe` and a scheduled task. The `.exe` installs itself: no background service, no driver, no installer framework.
 
 ---
 
@@ -20,7 +20,7 @@ Quick start
 
 <p align="center"><img src="assets/setup-window.png" width="560" alt="The nts-time setup window: seven steps, each marked done, under the heading 'nts-time is installed'"></p>
 
-If the servers don't answer or don't agree, setup stops at the first step, before Windows' time settings are touched. If a later step fails after Windows time sync was turned off, or the first scheduled run cannot start nts-time, setup turns Windows time sync back on with your original settings; a failed reinstall leaves the previous installation running. The window can't be closed while setup is changing things. That's it: nts-time now re-syncs at boot and every 15&nbsp;minutes, and appears in **Settings &rarr; Apps**. Double-clicking it again shows when it last synced, with buttons to update to the file you double-clicked or to uninstall.
+If Group Policy sets this PC's time source, or the PC takes its time from a Windows domain, setup stops before anything else and changes nothing (see [Domain and managed PCs](#domain-and-managed-pcs)). If the servers don't answer or don't agree, setup stops at the first step, before Windows' time settings are touched. If a later step fails after Windows time sync was turned off, or the first scheduled run cannot start nts-time, setup turns Windows time sync back on with your original settings; a failed reinstall leaves the previous installation running. The window can't be closed while setup is changing things. That's it: nts-time now re-syncs at boot and every 15&nbsp;minutes, and appears in **Settings &rarr; Apps**. Double-clicking it again shows when it last synced and how closely the servers agreed, with buttons to update to the file you double-clicked (keeping the servers and interval it was installed with), to uninstall, or to open the folder of logs. Its headline only says the clock is being kept when the last run was recent and corrected it; otherwise it says the check is overdue or did not correct the clock.
 
 The release isn't code-signed yet, so Windows may first show <samp>Windows protected your PC</samp>: choose **More info** &rarr; **Run anyway**, after [verifying the download](#verify).
 
@@ -35,7 +35,7 @@ From a terminal instead, where it also prints the full per-server report:
 time.cloudflare.com          offset -0.004260 s  delay 0.003396 s  stratum 3  (4 of 4 samples ok)
 nts.netnod.se                offset -0.009442 s  delay 0.164931 s  stratum 1  (4 of 4 samples ok)
 ...
-agreeing: time.cloudflare.com, nts.netnod.se, ... -> 8 of 8 responding servers agree
+agreeing: time.cloudflare.com, nts.netnod.se, ... -> 9 of 9 responding servers agree
 dry run: would correct -0.004354 s
 ```
 
@@ -59,7 +59,7 @@ Or compare against the release's `SHA256SUMS.txt`:
 <details>
 <summary><b>Build from source instead</b></summary>
 
-Needs a Rust toolchain (MSVC target) from [rustup.rs](https://rustup.rs).
+Needs Rust 1.95 or later (MSVC target), from [rustup.rs](https://rustup.rs).
 
 ```powershell
 git clone https://github.com/johnzfitch/nts-time
@@ -82,14 +82,14 @@ Everything it touches is listed here, and uninstalling reverses all of it.
 
 | | Before | After |
 |:--|:--|:--|
-| Time source | W32Time, plain NTP to `time.windows.com` | `nts-time.exe` over NTS, 8 independent operators |
+| Time source | W32Time, plain NTP to `time.windows.com` | `nts-time.exe` over NTS, 9 independent operators |
 | W32Time `Parameters\Type` | `NTP` | `NoSync` |
 | W32Time Secure Time Seeding[^sts] (`Config\UtilizeSslTimeData`) | `1` | `0` |
 | Tasks `\Microsoft\Windows\Time Synchronization\*` | Ready | Disabled |
 | New scheduled task | &mdash; | `\nts-time\Sync`, runs as SYSTEM at boot (+1&nbsp;min) and every 15&nbsp;min |
 | Program | &mdash; | `%ProgramFiles%\nts-time\nts-time.exe` |
-| Data | &mdash; | `%ProgramData%\nts-time\` (run log, monthly archives, backup; writable by SYSTEM and Administrators only) |
-| Settings &rarr; Apps | &mdash; | *nts-time* entry (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time`) |
+| Data | &mdash; | `%ProgramData%\nts-time\` (run log, monthly archives, backup, `clock.lock`; writable by SYSTEM and Administrators only) |
+| Settings &rarr; Apps | &mdash; | *nts-time* entry (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time`, with `IntervalMinutes` for the status window) |
 
 Your original W32Time settings are saved once, to `%ProgramData%\nts-time\w32time-backup.json`, before anything changes. A reinstall never overwrites that backup.
 
@@ -99,6 +99,15 @@ The elevated installer only loads system DLLs from `System32`, never from the fo
 
 > [!WARNING]
 > Turning <mark>Settings &rarr; Time &amp; language &rarr; Set time automatically</mark> back **on** switches W32Time back to plain NTP. It will then fight nts-time over the clock. Leave it off, or uninstall nts-time first.
+
+### Domain and managed PCs
+
+Setup first checks what sets the clock now, and leaves it alone when someone else is in charge of it:
+
+- **Group Policy sets the time source** (`HKLM\SOFTWARE\Policies\Microsoft\W32Time\Parameters\Type`, from *Configure Windows NTP Client*): setup refuses. W32Time takes that policy over its own settings, so it would go on setting the clock alongside nts-time. Whoever manages the PC can change the policy.
+- **The PC takes its time from its Windows domain** (W32Time type `NT5DS` or `AllSync`, unless a policy *Type* of `NoSync` overrides it): setup refuses unless you run `nts-time install --replace-domain-time` from an administrator prompt. Think before you do: domain sign-in (Kerberos) fails when this PC's clock is too far from the domain controllers' (more than 5&nbsp;minutes by default; the domain's Kerberos policy sets the limit), and nts-time sets the clock from its NTS servers, not from the domain. That is only safe when the domain controllers themselves keep accurate time, and the domain's time is usually someone else's decision. An update or repair of an installation that already keeps the clock doesn't ask again.
+
+In a virtual machine the host can also set the guest's clock (Hyper-V's time synchronization integration service, VMware Tools' time sync). nts-time doesn't detect this; turn the host's time sync off for the guest if you want nts-time to be the only source.
 
 ---
 
@@ -121,7 +130,7 @@ sequenceDiagram
     Note over T: keep lowest-delay sample per server, intersect all servers, step or slew
 ```
 
-Each run is one shot: it queries every server, decides, corrects, and exits. The protocol work (NTS-KE, cookies, `AEAD_AES_SIV_CMAC`, packet parsing and response validation) comes from [`ntp-proto`][ntp-proto], the library behind [ntpd-rs][ntpd-rs]. It's pinned to an exact version because its API is internal. The application code in [`src/`](src) handles server selection, clock control and logging.
+Each run is one shot: it queries every server, decides, corrects, and exits. The protocol work (NTS-KE, cookies, `AEAD_AES_SIV_CMAC`, packet parsing and response validation) comes from [`statime-ntp`][statime-ntp], the protocol library of [Statime][statime] (formerly ntpd-rs). It's pinned to an exact version because its API is internal. The application code in [`src/`](src) handles server selection, clock control and logging.
 
 ### The rules it won't bend
 
@@ -148,6 +157,7 @@ Each run is one shot: it queries every server, decides, corrects, and exits. The
 | `nts.meta.com` | Meta | anycast, stratum&nbsp;1 |
 | `ntp1.wiktel.com` | Wikstrom Telephone Company | US, stratum&nbsp;1 |
 | `time1.mbix.ca` | Manitoba Internet Exchange | Canada, stratum&nbsp;1 |
+| `time.internetuniverse.org` | internetuniverse.org | this project's own server, stratum&nbsp;4 |
 
 Sonic's `time.sonic.net` servers aren't included: they serve plain NTP only, with no NTS-KE on TCP&nbsp;4460. More NTS servers are listed at [jauderho/nts-servers](https://github.com/jauderho/nts-servers), which doesn't vouch for them, so check any you add.
 
@@ -181,9 +191,11 @@ Reference
 | `--slew-test` | | Diagnostic: runs 0, +500, &minus;500, 0&nbsp;ppm for 10&nbsp;s each and prints the drift actually measured. Needs admin, and moves the clock by &lt;&nbsp;5&nbsp;ms. The raw samples go to a new `slew-test-<unix time>.json` next to `nts-time.exe` |
 | `--version` | | Print version |
 
-Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>64</samp> bad arguments.
+Exit codes: <samp>0</samp> ok &middot; <samp>1</samp> error &middot; <samp>2</samp> servers didn't agree, clock untouched &middot; <samp>3</samp> offset over `--max-offset`, clock untouched &middot; <samp>4</samp> another nts-time run was changing the clock for a minute, this one did nothing &middot; <samp>5</samp> run went well but its line could not be added to `--log` &middot; <samp>64</samp> bad arguments.
 
-`nts-time install` takes `--servers` and `--interval MINUTES` (1&ndash;1440, default 15); `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it.
+Only one run changes the clock at a time: `--apply` and `--slew-test` hold `%ProgramData%\nts-time\clock.lock`, which only SYSTEM and Administrators can open, from before the measurement until the run is logged. That holds for a copy run by hand on a PC where nts-time was never installed too: it creates the data folder as setup would, and won't change the clock without the lock. Writing to a `--log` has its own lock, `<log>.lock` beside it, so runs that don't change the clock (dry runs, skipped runs) can't interleave their lines or lose one to the monthly rotation. In the data folder it is for SYSTEM and Administrators only, like `clock.lock`; beside a log anywhere else it takes that folder's permissions, so whoever can write the log can lock it.
+
+`nts-time install` takes `--servers`, `--interval MINUTES` (1&ndash;1440, default 15) and `--replace-domain-time`, or `--keep-settings` instead of the first two to keep what the installed task runs with (what the status window's Update does); `nts-time uninstall` takes nothing. Both ask for administrator approval when they need it.
 
 Use `--version` and `--slew-test` on their own. Combining a diagnostic option with other flags is rejected, so a command such as `--slew-test --version` cannot accidentally move the clock.
 
@@ -192,7 +204,7 @@ Use `--version` and `--slew-test` on their own. Combining a diagnostic option wi
 <details>
 <summary><b>Reading the log</b></summary>
 
-Every run is one line in `%ProgramData%\nts-time\runs.jsonl`, about 10&nbsp;KB with every sample from every server. On the first run of each month (UTC) the previous month's file is zipped to `runs-YYYY-MM.zip` beside it, about 5&nbsp;MB, which Explorer opens like a folder; a log that reaches 100&nbsp;MB first is zipped early. Once the archives together pass 1&nbsp;GB the oldest are deleted, which at 15-minute runs takes well over a decade. Summary of the latest runs:
+Every run is one line in `%ProgramData%\nts-time\runs.jsonl`, about 10&nbsp;KB with every sample from every server. On the first run of each month (UTC) the previous month's file is zipped to `runs-YYYY-MM.zip` beside it, about 5&nbsp;MB, which Explorer opens like a folder; a log that reaches 100&nbsp;MB first is zipped early. Once the archives together pass 1&nbsp;GB the oldest are deleted, which at 15-minute runs takes well over a decade. A `--log` of your own is rotated the same way, so its name can't itself end in `-YYYY-MM.jsonl`: that's how another log's archived months are named. Summary of the latest runs:
 
 ```powershell
 Get-Content $env:ProgramData\nts-time\runs.jsonl -Tail 10 | ForEach-Object {
@@ -229,7 +241,7 @@ w32tm /stripchart /computer:time.nist.gov /dataonly /samples:3
   <dd>SmartScreen warns about programs it hasn't seen often, and releases aren't code-signed yet. Check the download against <code>SHA256SUMS.txt</code> or its attestation, then choose <b>More info</b> &rarr; <b>Run anyway</b>.</dd>
   <dt><samp>administrator approval was declined; nothing was changed</samp></dt>
   <dd>The UAC prompt was cancelled. Installing and uninstalling need administrator rights; the report-only run doesn't.</dd>
-  <dt><samp>SeSystemtimePrivilege not held</samp></dt>
+  <dt><samp>changing the clock needs an administrator prompt</samp> or <samp>SeSystemtimePrivilege not held</samp></dt>
   <dd><code>--apply</code> was run without admin rights. The scheduled task runs as SYSTEM, so this only happens when you run it by hand.</dd>
 </dl>
 
@@ -270,7 +282,7 @@ Limitations
 - **Windows 10/11, x64.** Developed and tested on Windows&nbsp;11 build 26200. Other builds should work, since the APIs exist from Windows&nbsp;10, but haven't been tried. Reports are welcome.
 - **Client only.** It doesn't serve time to other machines.
 - **Delay attacks are bounded, not prevented.** NTS authenticates what a server said, not how long the packet took. Someone on the network path can hold packets back and shift a measurement by up to half the round-trip delay. Replies that took over 2&nbsp;s are discarded, so the shift is under 1&nbsp;s, and it doesn't accumulate from one run to the next.
-- Built on [`ntp-proto`][ntp-proto]'s internal API, pinned to `=1.9.0`. Upgrading means re-checking that API.
+- Built on [`statime-ntp`][statime-ntp]'s internal API, pinned to `=0.1.0` (with `statime-base` `=0.2.0`). That release comes from a Statime workspace still versioned `2.0.0-alpha`; upgrading means re-checking that API.
 
 License
 -------
@@ -285,7 +297,7 @@ Free for anyone to use, modify and redistribute, under either of [MIT](LICENSE-M
 [release-badge]: https://img.shields.io/github/v/release/johnzfitch/nts-time?label=release
 [license-badge]: https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue
 [rfc8915]: https://www.rfc-editor.org/rfc/rfc8915
-[ntpd-rs]: https://github.com/pendulum-project/ntpd-rs
-[ntp-proto]: https://crates.io/crates/ntp-proto
+[statime]: https://github.com/trifectatechfoundation/statime
+[statime-ntp]: https://crates.io/crates/statime-ntp
 [sts]: https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/windows-time-service-tools-and-settings
 [precise]: https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-setsystemtimeadjustmentprecise

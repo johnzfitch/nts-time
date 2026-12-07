@@ -71,6 +71,8 @@ function Assert-Installed([int]$Interval) {
     $apps = Get-ItemProperty $appsKey
     Assert-True ($apps.UninstallString -eq "`"$installed`" uninstall") "UninstallString: $($apps.UninstallString)"
     Assert-True ($apps.DisplayName -eq 'nts-time' -and $apps.NoModify -eq 1) 'Apps entry fields'
+    # The status window reads the interval here, since it cannot read the SYSTEM task.
+    Assert-True ((Get-RegistryValue $appsKey IntervalMinutes) -eq $Interval) "IntervalMinutes is $(Get-RegistryValue $appsKey IntervalMinutes)"
     # Uninstall can need a prompt and waits for Enter, so no unattended form is advertised.
     Assert-True ($null -eq (Get-RegistryValue $appsKey QuietUninstallString)) 'QuietUninstallString must not be set'
     foreach ($dir in @($binDir, $dataDir)) {
@@ -170,6 +172,40 @@ if ($FaultExe) {
     if ($prior) { $script:lastStarted = [double]$prior.started_unix }
 }
 
+# P. Someone else is in charge of the clock: setup refuses before it changes anything.
+function Invoke-Refused([string]$Step, [string]$Expect, [string[]]$Arguments) {
+    $out = & $Exe install @Arguments | Out-String
+    $code = $LASTEXITCODE
+    Write-Output $out
+    Assert-True ($code -eq 1) "${Step}: install exited $code, expected 1"
+    Assert-True ($out -match $Expect) "${Step}: install did not say why it stopped"
+    Assert-True ($null -eq (Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync' -ErrorAction SilentlyContinue)) "${Step}: a task was registered"
+    Assert-True (-not (Test-Path $appsKey)) "${Step}: a Settings > Apps entry was written"
+}
+#    P1. Group Policy sets a time source, which W32Time would go on following: refused, even
+#        when told to replace domain time.
+$policyRoot = 'HKLM:\SOFTWARE\Policies\Microsoft\W32Time'
+$policyKey = Join-Path $policyRoot 'Parameters'
+Assert-True ($null -eq (Get-RegistryValue $policyKey Type)) 'the runner already has a W32Time policy'
+$hadPolicyRoot = Test-Path $policyRoot
+New-Item -Force $policyKey | Out-Null
+New-ItemProperty $policyKey -Name Type -Value NTP -PropertyType String -Force | Out-Null
+try {
+    Invoke-Refused 'Group Policy' 'Group Policy sets this PC' @('--replace-domain-time')
+} finally {
+    if ($hadPolicyRoot) { Remove-ItemProperty $policyKey -Name Type } else { Remove-Item $policyRoot -Recurse -Force }
+}
+Assert-W32TimeIs $original 'Group Policy refusal'
+#    P2. The PC follows its domain: refused unless --replace-domain-time.
+Set-ItemProperty $w32Param -Name Type -Value NT5DS
+try {
+    Invoke-Refused 'domain time' 'replace-domain-time' @()
+    Assert-True ((Get-RegistryValue $w32Param Type) -eq 'NT5DS') 'domain time refusal changed W32Time'
+} finally {
+    Set-ItemProperty $w32Param -Name Type -Value $original.Type
+}
+Assert-W32TimeIs $original 'domain time refusal'
+
 # 0. A log left from last month: the first scheduled run closes it off into a zip beside it
 #    and starts a new one, and setup still finds that run's result.
 $lastMonth = [DateTimeOffset]::UtcNow.AddDays(-40)
@@ -182,7 +218,9 @@ icacls $runs /setowner '*S-1-5-32-544' | Out-Null
 $archive = Join-Path $dataDir ("runs-{0:yyyy-MM}.zip" -f $lastMonth.UtcDateTime)
 
 # 1. Install from the build directory, as a user would from Downloads.
-$output = & $Exe install --interval 30 | Out-String
+# Six of the default servers, so an update has a server list of its own to keep.
+$customServers = 'time.cloudflare.com=cloudflare,nts.netnod.se=netnod,ptbtime1.ptb.de=ptb,nts.time.nl=sidn,nts.meta.com=meta,time1.mbix.ca=mbix'
+$output = & $Exe install --interval 30 --servers $customServers | Out-String
 Write-Output $output
 Assert-True ($LASTEXITCODE -eq 0) "install exited $LASTEXITCODE"
 Assert-Installed 30
@@ -203,6 +241,43 @@ $info = Get-ScheduledTaskInfo -TaskPath '\nts-time\' -TaskName 'Sync'
 Assert-True ($info.LastTaskResult -in @(0, 2, 3)) "first scheduled run returned $($info.LastTaskResult)"
 if ($info.LastTaskResult -ne 0) { Write-Output "::warning::first scheduled run returned $($info.LastTaskResult) (servers disagreed or offset too large)" }
 $backupHash = (Get-FileHash -LiteralPath $backup).Hash
+
+# 1b. Another run holding the clock: a manual --apply waits for it, gives up after a minute,
+#     changes nothing and says so, in its exit code and in the log.
+$lockFile = Join-Path $dataDir 'clock.lock'
+$held = [IO.File]::Open($lockFile, 'OpenOrCreate', 'Read', 'None')
+try {
+    & $installed --apply --log $runs | Out-Host
+    $code = $LASTEXITCODE
+} finally {
+    $held.Dispose()
+}
+Assert-True ($code -eq 4) "a run that found the clock held exited $code, expected 4"
+$skipped = Get-LastRun
+Assert-True ($skipped.action -like 'skipped: another nts-time run*') "the skipped run logged: $($skipped.action)"
+Assert-True ([double]$skipped.started_unix -gt $script:lastStarted) 'the skipped run wrote no log line'
+$script:lastStarted = [double]$skipped.started_unix
+# Created by the task, for SYSTEM and Administrators only.
+$lockAcl = Get-Acl -LiteralPath $lockFile
+Assert-True $lockAcl.AreAccessRulesProtected 'clock.lock must not inherit'
+$who = @($lockAcl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "clock.lock grants $($who -join ',')"
+# The log's own lock, which runs that skip the clock lock still take: not readable by users,
+# who could otherwise hold it open and keep every run from logging.
+$logLockAcl = Get-Acl -LiteralPath "$runs.lock"
+Assert-True $logLockAcl.AreAccessRulesProtected 'runs.jsonl.lock must not inherit'
+$who = @($logLockAcl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+# Only SYSTEM and Administrators: setup trusts nothing else in the data folder.
+Assert-True (($who -join ',') -eq 'S-1-5-18,S-1-5-32-544') "runs.jsonl.lock grants $($who -join ',')"
+
+# 1c. Update from the status window (install --keep-settings): the interval chosen at
+#     install stays, instead of going back to the default.
+& $Exe install --keep-settings
+Assert-True ($LASTEXITCODE -eq 0) "update exited $LASTEXITCODE"
+Assert-Installed 30
+$updatedArgs = (Get-ScheduledTask -TaskPath '\nts-time\' -TaskName 'Sync').Actions[0].Arguments
+Assert-True ($updatedArgs -like "*--servers `"$customServers`"*") "update dropped the servers: $updatedArgs"
+Assert-FreshRun 'update'
 
 # 2. Reinstall over it: same result, and the original backup is kept.
 & $Exe install
@@ -243,5 +318,27 @@ Assert-True (@($renames | Where-Object { $_ -like '*\nts-time.exe' }).Count -eq 
 & $Exe uninstall
 Assert-True ($LASTEXITCODE -eq 0) "uninstall with the download exited $LASTEXITCODE"
 Assert-Uninstalled $original
+
+# 6. A copy that was never installed still takes the clock lock: with no data folder, --apply
+#    creates it as setup would and holds clock.lock in it. The server cannot answer, so the
+#    run ends without agreement (exit 2) and the clock is not changed.
+$aside = "$dataDir.e2e-aside"
+if (Test-Path -LiteralPath $dataDir) { Move-Item -LiteralPath $dataDir $aside }
+try {
+    & $Exe --apply --servers 192.0.2.1=unreachable --min-agree 1 | Out-Host
+    $code = $LASTEXITCODE
+    Assert-True ($code -eq 2) "a never-installed --apply exited $code, expected 2"
+    # Expected, and checked: not the script's own result (Actions ends a step with the last
+    # program's exit code).
+    $global:LASTEXITCODE = 0
+    Assert-True (Test-Path -LiteralPath (Join-Path $dataDir 'clock.lock')) 'a never-installed --apply took no clock lock'
+    $dirAcl = Get-Acl -LiteralPath $dataDir
+    Assert-True $dirAcl.AreAccessRulesProtected 'the data folder a never-installed run created must not inherit'
+    $owner = $dirAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    Assert-True ($owner -eq 'S-1-5-32-544') "the data folder a never-installed run created is owned by $owner"
+} finally {
+    Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $aside) { Move-Item -LiteralPath $aside $dataDir }
+}
 
 Write-Output "Self-install end-to-end: $script:checks assertions passed"

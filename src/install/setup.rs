@@ -13,11 +13,12 @@ use super::acl::{self, Checker, wide};
 use super::gui;
 use super::log::Log;
 use super::text::{
-    check_failure, check_summary, compact_timestamp, corrected, describe_run, run_since, sentence,
-    utc_task_boundary, utc_timestamp,
+    check_failure, check_summary, compact_timestamp, corrected, describe_run, last_line, run_after,
+    sentence, utc_task_boundary, utc_timestamp,
 };
 use super::{
-    InstallOptions, Paths, REPOSITORY, UNINSTALL_HINT, UNINSTALL_KEY, fail_point, os, task, w32time,
+    INTERVAL_VALUE, InstallOptions, Paths, REPOSITORY, UNINSTALL_HINT, UNINSTALL_KEY, fail_point,
+    os, task, w32time,
 };
 
 pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Result<(), String> {
@@ -34,7 +35,9 @@ pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Resul
     println!();
     match &result {
         Ok(()) => {
-            log.say("nts-time is installed and will keep this PC's clock accurate.");
+            log.say(
+                "nts-time is installed and keeps this PC's clock in step with the time servers.",
+            );
             log.say(UNINSTALL_HINT);
         }
         Err(e) => {
@@ -49,7 +52,32 @@ pub(super) fn install(opts: &InstallOptions, window: Option<gui::Sink>) -> Resul
     result
 }
 
+/// The status window's Update: the options with the servers and interval the installed
+/// task runs with, so an update does not put back the defaults. Those are checked as if
+/// given on the command line; ones that are not fit stop setup. `None` when there is no
+/// task to keep them from (a first install): then the options stay as they are.
+fn kept_settings(opts: &InstallOptions) -> Result<Option<InstallOptions>, String> {
+    let Some((servers, interval_minutes)) = task::installed_settings()? else {
+        return Ok(None);
+    };
+    if let Some(s) = &servers {
+        super::check_servers(s).map_err(|e| format!("the installed task's servers: {e}"))?;
+    }
+    Ok(Some(InstallOptions {
+        servers,
+        interval_minutes,
+        ..opts.clone()
+    }))
+}
+
 pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), String> {
+    let kept = if opts.keep_settings {
+        kept_settings(opts)?
+    } else {
+        None
+    };
+    let from_task = kept.is_some();
+    let opts = kept.as_ref().unwrap_or(opts);
     let p = Paths::new()?;
     let checker = Checker::default();
     let source =
@@ -59,6 +87,17 @@ pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), 
         dry_args = vec!["--servers".to_string(), s.clone()];
     }
     let cfg = crate::parse_args(dry_args.clone())?;
+
+    // Before anything else, the folders and the network included: a clock someone else is in
+    // charge of is left alone.
+    let (own, policy) = w32time::time_source()?;
+    if let Err(e) =
+        w32time::may_take_over(own.as_deref(), policy.as_deref(), opts.replace_domain_time)
+    {
+        log.begin("Checking what sets this PC's clock");
+        log.fail("someone else manages it");
+        return Err(e);
+    }
 
     // Validate existing contents before changing parent ACLs: propagation must not hide
     // previously writable files (or writable handles opened before installation). Every
@@ -76,6 +115,18 @@ pub(super) fn install_inner(opts: &InstallOptions, log: &mut Log) -> Result<(), 
         "nts-time {} install from {}",
         env!("CARGO_PKG_VERSION"),
         source.display()
+    ));
+    if from_task {
+        log.detail(&format!(
+            "keeping the installed settings: servers {}, every {} min",
+            opts.servers.as_deref().unwrap_or("(the defaults)"),
+            opts.interval_minutes
+        ));
+    }
+    log.detail(&format!(
+        "W32Time Type={} (Group Policy: {})",
+        own.as_deref().unwrap_or("(none)"),
+        policy.as_deref().unwrap_or("none")
     ));
     install_steps(opts, &p, &checker, &source, &cfg, log)
 }
@@ -276,6 +327,8 @@ pub(super) fn register_task(opts: &InstallOptions, p: &Paths, log: &mut Log) -> 
         task::NAME,
         opts.interval_minutes
     ));
+    // For the status window, which cannot read the task: it says a run is overdue by it.
+    w32time::Key::open(UNINSTALL_KEY, true)?.set_dword(INTERVAL_VALUE, opts.interval_minutes)?;
     log.end("done");
     Ok(())
 }
@@ -303,12 +356,10 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
         "Running the first sync",
         "Running the first sync (this can take a few minutes)",
     );
-    // Only what this run appends counts: earlier lines may be there from an earlier install.
-    // Its record is the first one started from now on (less a second for rounding).
-    let since = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-        - 1.0;
+    // Only what this run appends counts: earlier lines may be there from an earlier install,
+    // and one from a run that set the clock back even "starts" after now. So the record is
+    // the first line after the log's last line now (see `run_after`).
+    let before = last_line(&p.log);
     let outcome = match fail_point("first-run") {
         // Stands in for a task whose program cannot be started (file not found).
         Err(_) => Ok(task::RunOutcome::Finished(0x8007_0002_u32 as i32)),
@@ -323,13 +374,13 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
         }
         Ok(task::RunOutcome::Finished(result)) => {
             log.detail(&format!("first run: LastTaskResult=0x{result:08X}"));
-            let mut record = run_since(&p.log, since);
+            let mut record = run_after(&p.log, before.as_deref());
             for _ in 0..10 {
-                if record.is_some() || matches!(result, 0..=3) {
+                if record.is_some() || matches!(result, 0..=5) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(1));
-                record = run_since(&p.log, since);
+                record = run_after(&p.log, before.as_deref());
             }
             match record {
                 Some(v) => {
@@ -345,9 +396,9 @@ pub(super) fn first_sync(p: &Paths, checker: &Checker, log: &mut Log) -> Result<
                     }
                     return Ok(());
                 }
-                // nts-time ran (its own exit codes) but recorded nothing, or the scheduler
+                // nts-time ran (its own exit codes, 0 to 5) but recorded nothing, or the scheduler
                 // has not reported yet: not proof that the task cannot run.
-                None if matches!(result, 0..=3) || task::is_scheduler_status(result) => {
+                None if matches!(result, 0..=5) || task::is_scheduler_status(result) => {
                     log.warn("finished without recording a result; it runs again at the next scheduled time");
                     return Ok(());
                 }
@@ -440,8 +491,24 @@ pub(super) fn wait_for_current_run(log: &mut Log) -> Result<(), String> {
     if task::state()? == Some(task::RUNNING) {
         return Err("the running sync did not stop; try again in a few minutes".into());
     }
-    match crate::clock::prepare() {
-        Ok(()) => log.end("stopped it and reset the clock rate"),
+    // The stopped run may have left a slew going: undo it, but only holding the clock lock,
+    // as every run does (see `crate::clocklock`), or this could cancel the slew of a copy
+    // run by hand meanwhile. Without a data folder there is no lock to take, and no run that
+    // could hold one (each makes the folder first): reset then, without making the folder,
+    // which an uninstall would otherwise leave behind.
+    use crate::clocklock::{Acquired, WAIT, acquire_if_installed};
+    match acquire_if_installed(WAIT) {
+        Ok(Acquired::Busy) => log.warn(
+            "stopped it; another nts-time run is changing the clock, so the clock rate is left to it",
+        ),
+        Ok(held) => {
+            let reset = crate::clock::prepare();
+            drop(held);
+            match reset {
+                Ok(()) => log.end("stopped it and reset the clock rate"),
+                Err(e) => log.warn(&format!("stopped it; could not reset the clock rate ({e})")),
+            }
+        }
         Err(e) => log.warn(&format!("stopped it; could not reset the clock rate ({e})")),
     }
     Ok(())

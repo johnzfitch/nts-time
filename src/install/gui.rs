@@ -407,7 +407,14 @@ impl State {
             unsafe { ShowWindow(self.progress, 0) };
         }
 
-        let mut buttons = vec![(ID_LOG, "Open log")];
+        // A folder (the status page's: the run log, its monthly archives and the setup log)
+        // or the one log file a setup or uninstall writes.
+        let log_label = if self.log.as_ref().is_some_and(|l| l.is_dir()) {
+            "Open logs folder"
+        } else {
+            "Open log"
+        };
+        let mut buttons = vec![(ID_LOG, log_label)];
         for action in &self.actions {
             buttons.push(match action {
                 Action::Update => (ID_UPDATE, "Update"),
@@ -798,13 +805,20 @@ impl State {
         }
     }
 
-    /// With Notepad from System32 by full path. Not through the file association for .log:
-    /// the setup window runs elevated, and that association is the user's to change, so any
-    /// program running as the user could otherwise be started with administrator rights.
+    /// A file with Notepad from System32, a folder with Explorer, each by full path. Not
+    /// through the file or folder association: the setup window runs elevated, and those
+    /// associations are the user's to change, so any program running as the user could
+    /// otherwise be started with administrator rights.
     fn open_log(&self) {
         if let Some(log) = &self.log {
-            let notepad = super::os::system_dir().join("notepad.exe");
-            let (verb, file) = (wide("open"), wide(&notepad));
+            let system = super::os::system_dir();
+            let program = if log.is_dir() {
+                // explorer.exe lives in the Windows directory, System32's parent.
+                system.parent().unwrap_or(&system).join("explorer.exe")
+            } else {
+                system.join("notepad.exe")
+            };
+            let (verb, file) = (wide("open"), wide(&program));
             let params = wide(super::os::quote_arg(&log.to_string_lossy()));
             unsafe {
                 ShellExecuteW(
@@ -825,7 +839,11 @@ impl State {
             Action::Update => "install",
             Action::Uninstall => "uninstall",
         };
-        let args = [verb.to_string(), super::WINDOW_FLAG.to_string()];
+        let mut args = vec![verb.to_string(), super::WINDOW_FLAG.to_string()];
+        if matches!(action, Action::Update) {
+            // The servers and interval chosen at install stay (see `setup::kept_settings`).
+            args.push("--keep-settings".to_string());
+        }
         match super::os::relaunch_elevated(&args, false) {
             Ok(_) => unsafe {
                 DestroyWindow(self.hwnd);
@@ -1146,7 +1164,7 @@ pub fn preview(which: &str) -> i32 {
     match which {
         "status" => run(
             Page::Status {
-                title: "nts-time is keeping this PC's clock accurate".into(),
+                title: "nts-time is keeping this PC's clock in step with the time servers".into(),
                 subtitle: "It checks the time with authenticated time servers (NTS) at startup and every 15 minutes.".into(),
                 rows: vec![
                     Row {
@@ -1157,7 +1175,7 @@ pub fn preview(which: &str) -> i32 {
                     Row {
                         image: IMG_NTS_SERVERS,
                         label: "Time servers".into(),
-                        value: "8 of 8 agree".into(),
+                        value: "8 of 8 agree, to within ±2.4 ms".into(),
                     },
                     Row {
                         image: IMG_APP_LOGO,
@@ -1172,7 +1190,8 @@ pub fn preview(which: &str) -> i32 {
                 ],
                 actions: vec![Action::Update, Action::Uninstall],
             },
-            log,
+            // As the installed status window does: the folder of logs.
+            Some(PathBuf::from(r"C:\ProgramData\nts-time")),
             None,
         ),
         "uninstall" => run(
@@ -1202,7 +1221,7 @@ pub fn preview(which: &str) -> i32 {
                     sink.send(Event::End(mark, outcome.into()));
                 }
                 sink.send(Event::Say(
-                    "nts-time is uninstalled. Windows keeps the clock in sync again.".into(),
+                    "nts-time is uninstalled and Windows' time settings are back, but Windows Time did not start, so nothing keeps the clock in sync yet. Start the Windows Time service, or restart the PC.".into(),
                 ));
                 (Mark::Done, "nts-time is uninstalled".into())
             })),
@@ -1223,7 +1242,7 @@ pub fn preview(which: &str) -> i32 {
                     }
                     sink.send(Event::End(
                         Mark::Done,
-                        "8 of 8 agree; this PC's clock is 1.7 ms ahead".into(),
+                        "8 of 8 agree; this PC's clock is 1.7 ms ahead (±2.4 ms)".into(),
                     ));
                     // A bug in a step: the window must still become closable.
                     assert!(!panics, "a step panicked (preview)");
@@ -1250,7 +1269,7 @@ pub fn preview(which: &str) -> i32 {
                             "clock corrected by 1.8 ms, gradually over 4 s".into(),
                         ));
                         sink.send(Event::Say(
-                            "nts-time is installed and will keep this PC's clock accurate.".into(),
+                            "nts-time is installed and keeps this PC's clock in step with the time servers.".into(),
                         ));
                         sink.send(Event::Say(
                             "To uninstall: find nts-time in Settings > Apps, then choose Uninstall."

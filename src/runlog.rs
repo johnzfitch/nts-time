@@ -26,6 +26,84 @@ pub(crate) const ROTATE_BYTES: u64 = 100 * 1024 * 1024;
 /// The archives together are kept under this.
 pub(crate) const KEEP_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// How long a run waits for another to finish with the log: closing off a month and
+/// zipping it takes seconds at most.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Held while this process rotates the log or appends to it; released on drop.
+pub(crate) struct LogLock(#[allow(dead_code)] crate::clocklock::ClockLock);
+
+/// For `<log>.lock` in nts-time's data folder: SYSTEM and Administrators, nothing
+/// inherited. Not readable by other users, as files in that folder otherwise are: anyone
+/// who could open it could hold it and keep every run from logging. Setup trusts nothing
+/// else there.
+const LOCK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// The permissions a log's lock is made with, by where the log is, never by who happens to
+/// make it first: in the data folder (`data_dir`), [`LOCK_SDDL`]; anywhere else, the
+/// folder's own (`None`, inherited), so whoever may write that log may lock it, elevated or
+/// not, and who that is stays the folder owner's choice. The data folder however it is
+/// spelled (`C:\PROGRA~3\nts-time`, a junction to it): by identity once it exists, by path
+/// before.
+fn lock_sddl(log_dir: &Path, data_dir: Option<&Path>) -> Option<&'static str> {
+    use crate::install::os::{same_file, same_path};
+    data_dir
+        .is_some_and(|d| same_path(log_dir, d) || same_file(log_dir, d))
+        .then_some(LOCK_SDDL)
+}
+
+/// One writer of a log at a time, from rotation to the appended line. The clock lock does
+/// not cover that: dry runs and a run skipped for the clock lock write to the log without
+/// it, and two writers at once could interleave a line, or append to a log another is
+/// zipping and lose the line. The lock is a file beside the log, `<log>.lock`, held open
+/// with no sharing (see `clocklock::hold`).
+pub(crate) fn lock(path: &Path, wait: Duration) -> Result<LogLock, String> {
+    let data_dir = crate::install::Paths::new().ok().map(|p| p.data_dir);
+    lock_with(path, wait, data_dir.as_deref())
+}
+
+/// `lock`, with nts-time's data folder given.
+fn lock_with(path: &Path, wait: Duration, data_dir: Option<&Path>) -> Result<LogLock, String> {
+    use crate::clocklock::{Acquired, hold};
+    let lock_path = with_suffix(path, ".lock");
+    let log_dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let sddl = lock_sddl(log_dir, data_dir);
+    if sddl.is_some() {
+        // nts-time's data folder: never made here (only setup and a run about to change the
+        // clock make it, with its own permissions; anything else would leave one the user
+        // owns, which setup refuses), and written only once trusted, as the clock lock does
+        // it: a folder or junction someone else put there is never written through.
+        if std::fs::symlink_metadata(log_dir).is_err() {
+            return Err(format!(
+                "cannot lock log {}: nts-time's data folder {} is not there",
+                path.display(),
+                log_dir.display()
+            ));
+        }
+        crate::install::acl::Checker::default()
+            .assert_trusted_item(log_dir, true)
+            .map_err(|e| format!("not writing log {}: {e}", path.display()))?;
+    } else if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match hold(&lock_path, wait, sddl) {
+        Ok(Acquired::Held(held)) => Ok(LogLock(held)),
+        Ok(Acquired::Busy) => Err(format!(
+            "another nts-time run kept {} busy for {} s; this run's line was not written",
+            path.display(),
+            wait.as_secs()
+        )),
+        Ok(Acquired::NotInstalled) => Err(format!(
+            "cannot lock log {}: its folder is missing",
+            path.display()
+        )),
+        Err(e) => Err(format!("cannot lock log {}: {e}", lock_path.display())),
+    }
+}
+
 /// Before a run's line is appended to the log at `path`: closes off an earlier month (or a
 /// log past `ROTATE_BYTES`) and tidies the archives. `now` is the run's start time. Returns
 /// what went wrong, if anything; the line can be appended either way.
@@ -128,13 +206,16 @@ fn free_name(dir: &Path, stem: &str, year: i64, month: u32) -> PathBuf {
             n => format!("{stem}-{year:04}-{month:02}-{n}"),
         })
         .map(|name| dir.join(name))
+        // Suffixes, not with_extension: a stem with a dot of its own (`nts.runs`) would have
+        // its last part taken for the extension and replaced, giving every candidate the same
+        // name and this search no end.
         .find(|base| {
-            !base.with_extension("jsonl").exists()
-                && !base.with_extension("zip").exists()
-                && !with_suffix(&base.with_extension("zip"), ".partial").exists()
+            !with_suffix(base, ".jsonl").exists()
+                && !with_suffix(base, ".zip").exists()
+                && !with_suffix(base, ".zip.partial").exists()
         })
+        .map(|base| with_suffix(&base, ".jsonl"))
         .expect("an unused name")
-        .with_extension("jsonl")
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -197,11 +278,26 @@ fn archive_key(name: &str, stem: &str, extension: &str) -> Option<(i64, u32, u32
     fields.next().is_none().then_some((year, month, n))
 }
 
+/// Whether a log at `path` would be taken for a closed-off month of another log beside it
+/// (`office-2026-11.jsonl` for `office.jsonl`'s), which that log's rotation zips and
+/// deletes. `--log` refuses such a name.
+pub(crate) fn looks_like_archive(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.char_indices()
+        .filter(|&(i, c)| c == '-' && i > 0)
+        .any(|(i, _)| archive_key(name, &name[..i], "jsonl").is_some())
+}
+
 /// Compresses every closed-off `.jsonl` into its `.zip` and then deletes it. One that
-/// cannot be is left for the next run, and the others are still done.
+/// cannot be is left for the next run, and the others are still done. One with a lock
+/// beside it is the live log of some run (one written before `--log` refused such names):
+/// left alone.
 fn compress_closed(dir: &Path, stem: &str) -> Vec<String> {
     siblings(dir, stem, "jsonl")
         .into_iter()
+        .filter(|(_, jsonl)| !with_suffix(jsonl, ".lock").exists())
         .filter_map(|(_, jsonl)| compress_one(&jsonl).err())
         .collect()
 }
@@ -211,22 +307,31 @@ fn compress_one(jsonl: &Path) -> Result<(), String> {
         let jsonl = jsonl.to_path_buf();
         let zip = jsonl.with_extension("zip");
         let partial = with_suffix(&zip, ".partial");
+        let mut data = vec![];
+        open_input(&jsonl)
+            .and_then(|mut f| f.read_to_end(&mut data))
+            .map_err(|e| format!("{}: {e}", jsonl.display()))?;
+        let name = jsonl
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("runs.jsonl");
         // A .zip is only ever there complete (it is renamed into place after being
-        // flushed), so a .jsonl beside one was left by a run that stopped just before
-        // deleting it.
-        if !zip.exists() {
+        // flushed), so a .jsonl beside one that holds exactly it was left by a run that
+        // stopped just before deleting it. One the zip does not hold is some other file
+        // that only has the name (another log's, say): both are kept.
+        if zip.exists() {
+            if !zip_holds(&zip, name, &data) {
+                return Err(format!(
+                    "{} is not what {} holds: both kept",
+                    jsonl.display(),
+                    zip.display()
+                ));
+            }
+        } else {
             if partial.exists() {
                 std::fs::remove_file(&partial)
                     .map_err(|e| format!("{}: {e}", partial.display()))?;
             }
-            let mut data = vec![];
-            open_input(&jsonl)
-                .and_then(|mut f| f.read_to_end(&mut data))
-                .map_err(|e| format!("{}: {e}", jsonl.display()))?;
-            let name = jsonl
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("runs.jsonl");
             let modified = std::fs::metadata(&jsonl)
                 .and_then(|m| m.modified())
                 .unwrap_or_else(|_| SystemTime::now());
@@ -269,6 +374,29 @@ fn prune(dir: &Path, stem: &str, keep_bytes: u64) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------- zip
+
+/// Whether `zip`, as `zip_one` writes one, holds `data` under `name`: by the name, CRC-32 and
+/// length in its local header, without inflating it. A zip that leaves those to a data
+/// descriptor after the file (flag bit 3, zeros in the header) is not one `zip_one` wrote,
+/// and it would seem to hold an empty file: it holds nothing here.
+fn zip_holds(zip: &Path, name: &str, data: &[u8]) -> bool {
+    let mut head = vec![];
+    if open_input(zip)
+        .and_then(|f| f.take(30 + name.len() as u64).read_to_end(&mut head))
+        .is_err()
+        || head.len() < 30 + name.len()
+    {
+        return false;
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes"));
+    u32_at(0) == 0x0403_4b50
+        && u16_at(6) & 0x0008 == 0
+        && u32_at(14) == crc32(data)
+        && u64::from(u32_at(22)) == data.len() as u64
+        && usize::from(u16_at(26)) == name.len()
+        && &head[30..30 + name.len()] == name.as_bytes()
+}
 
 /// A zip archive holding one Deflate-compressed file (PKWARE APPNOTE 6.3, no ZIP64: the
 /// live log is closed off long before 4 GiB).
@@ -450,6 +578,182 @@ mod tests {
     }
 
     #[test]
+    fn a_log_name_with_a_dot_in_its_stem_rotates_month_after_month() {
+        let dir = scratch("dotted");
+        let log = dir.join("nts.runs.jsonl");
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
+        assert_eq!(log_run(&log, &record(DEC_1), at(DEC_1)), None);
+        assert_eq!(names(&dir), ["nts.runs-2026-11.zip", "nts.runs.jsonl"]);
+        // The second rotation is the one that used to search for a free name forever.
+        let jan_1 = DEC_1 + 31 * 86_400;
+        assert_eq!(log_run(&log, &record(jan_1), at(jan_1)), None);
+        assert_eq!(
+            names(&dir),
+            [
+                "nts.runs-2026-11.zip",
+                "nts.runs-2026-12.zip",
+                "nts.runs.jsonl"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_live_log_named_like_an_archive_is_never_zipped_away() {
+        assert!(looks_like_archive(Path::new(
+            r"C:\logs\office-2026-11.jsonl"
+        )));
+        assert!(looks_like_archive(Path::new("a-b-2026-11-2.jsonl")));
+        assert!(!looks_like_archive(Path::new("office.jsonl")));
+        assert!(!looks_like_archive(Path::new("office-2026-11.log")));
+        assert!(!looks_like_archive(Path::new("-2026-11.jsonl")));
+        assert!(!looks_like_archive(Path::new("office-2026-13.jsonl")));
+        // Codex's case: office-2026-11.jsonl is the live log of another run (it has its
+        // lock), and office.jsonl's rotation must leave it be.
+        let dir = scratch("collide");
+        let other = dir.join("office-2026-11.jsonl");
+        std::fs::write(&other, record(NOV_30) + "\n").unwrap();
+        drop(lock(&other, Duration::ZERO).unwrap());
+        let log = dir.join("office.jsonl");
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
+        log_run(&log, &record(DEC_1), at(DEC_1));
+        assert!(other.exists(), "another run's live log was deleted");
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            record(NOV_30)
+                + "
+"
+        );
+        // This log was still closed off, under a free name.
+        assert!(
+            dir.join("office-2026-11-2.zip").exists(),
+            "{:?}",
+            names(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zip_with_a_data_descriptor_holds_no_empty_log() {
+        let dir = scratch("descriptor");
+        let zip = dir.join("office-2026-11.zip");
+        let name = "office-2026-11.jsonl";
+        let mut bytes = zip_one(name, b"", at(NOV_30)).unwrap();
+        std::fs::write(&zip, &bytes).unwrap();
+        assert!(zip_holds(&zip, name, b""));
+        // Another program's zip: CRC and length after the data, zeros in the header.
+        bytes[6] |= 0x08;
+        std::fs::write(&zip, &bytes).unwrap();
+        assert!(!zip_holds(&zip, name, b""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_that_only_shares_an_archives_name_is_kept() {
+        // Codex's case without a lock to tell it by: office-2026-11.jsonl is someone's own
+        // log (an older nts-time wrote it), and office.jsonl closed off November already.
+        let dir = scratch("same-name");
+        let log = dir.join("office.jsonl");
+        std::fs::write(&log, record(NOV_30) + "\n").unwrap();
+        log_run(&log, &record(DEC_1), at(DEC_1));
+        assert!(dir.join("office-2026-11.zip").exists(), "{:?}", names(&dir));
+        let other = dir.join("office-2026-11.jsonl");
+        let theirs = record(NOV_30 + 60) + "\n" + &record(NOV_30 + 120) + "\n";
+        std::fs::write(&other, &theirs).unwrap();
+        let problem = prepare(&log, at(DEC_1 + 60)).expect("reported");
+        assert!(problem.contains("both kept"), "{problem}");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), theirs);
+        // A .jsonl the zip does hold (a run stopped before deleting it) still goes.
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, record(NOV_30) + "\n").unwrap();
+        assert_eq!(prepare(&log, at(DEC_1 + 120)), None);
+        assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_in_the_data_folder_is_written_only_in_a_trusted_folder_that_is_there() {
+        let root = scratch("data-folder");
+        let data = root.join("nts-time");
+        // Missing: not made here, so an unelevated run cannot plant one the user owns.
+        let error = lock_with(&data.join("runs.jsonl"), Duration::ZERO, Some(&data))
+            .err()
+            .expect("locked a log in a missing data folder");
+        assert!(error.contains("is not there"), "{error}");
+        assert!(!data.exists());
+        // A junction someone put there: never written through.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&data)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let error = lock_with(&data.join("runs.jsonl"), Duration::ZERO, Some(&data))
+            .err()
+            .expect("locked a log through a junction");
+        assert!(error.contains("not writing log"), "{error}");
+        assert_eq!(names(&elsewhere), Vec::<String>::new());
+        std::fs::remove_dir(&data).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_writer_of_a_log_at_a_time() {
+        let dir = scratch("lock");
+        let log = dir.join("runs.jsonl");
+        let first = lock(&log, Duration::ZERO).unwrap();
+        let started = std::time::Instant::now();
+        let second = lock(&log, Duration::from_millis(300));
+        let error = second.err().expect("a second writer got the lock");
+        assert!(error.contains("busy"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        // Outside the data folder the lock has the folder's permissions, whoever made it
+        // (tests run both ways: CI is elevated), so the same writers can open it later.
+        let info = crate::install::acl::security_of(&dir.join("runs.jsonl.lock"))
+            .unwrap()
+            .unwrap();
+        assert!(!info.dacl_protected, "{info:?}");
+        // In the data folder: SYSTEM and Administrators only, also when made unelevated.
+        let data = Path::new(r"C:\ProgramData\nts-time");
+        assert_eq!(lock_sddl(data, Some(data)), Some(LOCK_SDDL));
+        assert_eq!(
+            lock_sddl(Path::new(r"C:\ProgramData\NTS-TIME\"), Some(data)),
+            Some(LOCK_SDDL)
+        );
+        assert_eq!(lock_sddl(&dir, Some(data)), None);
+        assert_eq!(lock_sddl(&dir, None), None);
+        // The data folder spelled some other way is still it (taking `dir` as the data
+        // folder): with a \\?\ prefix, or through a junction to it.
+        let verbatim = PathBuf::from(format!(
+            r"\\?\{}",
+            std::path::absolute(&dir).unwrap().display()
+        ));
+        assert_eq!(lock_sddl(&verbatim, Some(&dir)), Some(LOCK_SDDL));
+        let junction = scratch("lock-junction").join("to-data");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(lock_sddl(&junction, Some(&dir)), Some(LOCK_SDDL));
+        assert_eq!(lock_sddl(junction.parent().unwrap(), Some(&dir)), None);
+        std::fs::remove_dir(&junction).unwrap();
+        let _ = std::fs::remove_dir_all(junction.parent().unwrap());
+        drop(first);
+        let again = lock(&log, Duration::ZERO).unwrap();
+        // Rotation never takes the lock file for a log or an archive.
+        append(&log, &record(1)).unwrap();
+        drop(again);
+        assert_eq!(names(&dir), ["runs.jsonl", "runs.jsonl.lock"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn checksums_and_dates_follow_the_zip_format() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
@@ -542,7 +846,8 @@ mod tests {
             record(NOV_30 - 80 * 86_400) + "\n",
         )
         .unwrap();
-        std::fs::write(dir.join("runs-2026-10.jsonl"), "ignored\n").unwrap();
+        // The original of a zip that was written: the same bytes (see zip_holds).
+        std::fs::write(dir.join("runs-2026-10.jsonl"), "kept\n").unwrap();
         std::fs::write(
             dir.join("runs-2026-10.zip"),
             zip_one("runs-2026-10.jsonl", b"kept\n", at(NOV_30)).unwrap(),

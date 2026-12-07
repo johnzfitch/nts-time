@@ -2,6 +2,8 @@
 name = "nts-time"
 version = "0.3.0"
 edition = "2024"
+# statime-ntp 0.1.0 needs 1.95.
+rust-version = "1.95"
 description = "Sets the Windows clock from several NTS-authenticated (RFC 8915) time servers"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/johnzfitch/nts-time"
@@ -16,9 +18,11 @@ publish = false
 fault-injection = []
 
 [dependencies]
-# ntpd-rs protocol crate. Its API is internal and unstable, so the version is pinned exactly.
-ntp-proto = { version = "=1.9.0", features = ["__internal-api", "__internal-test"] }
+# Statime (formerly ntpd-rs) protocol crate. Its API is internal and unstable, so the version is pinned exactly.
+statime-ntp = { version = "=0.1.0", features = ["__internal-api", "__internal-test"] }
 # __internal-test only adds accessors (SourceNtsData::get_cookie/get_keys) and test helpers; no behaviour change.
+# PollInterval lives here since the rename; must be the same version statime-ntp uses.
+statime-base = "=0.2.0"
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -63,4 +67,4 @@ codegen-units = 1
 
 [dev-dependencies]
 # Exposes deterministic key fixtures for local authenticated-packet regression tests only.
-ntp-proto = { version = "=1.9.0", features = ["__internal-fuzz"] }
+statime-ntp = { version = "=0.1.0", features = ["__internal-fuzz"] }

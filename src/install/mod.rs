@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use gui::Mark;
 use remove::uninstall;
 use setup::install;
-use text::{ago, corrected, describe_run, last_run, servers_summary};
+use text::{age, ago, corrected, describe_run, last_run, servers_summary};
 
 /// Passed to the elevated copy by the copy that asked for approval: show the window, not
 /// console text. Not for people to type.
@@ -37,6 +37,9 @@ pub const WINDOW_FLAG: &str = "--window";
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nts-time";
 /// Windows 10 calls the list "Apps & features" and Windows 11 "Installed apps"; both are
 /// under Settings > Apps.
+/// Beside the Settings > Apps entry, where a standard account can read it (the task it
+/// describes cannot be): minutes between scheduled runs. Before 0.3.1 it was not saved.
+const INTERVAL_VALUE: &str = "IntervalMinutes";
 const UNINSTALL_HINT: &str =
     "To uninstall: find nts-time in Settings > Apps, then choose Uninstall.";
 const REPOSITORY: &str = "https://github.com/johnzfitch/nts-time";
@@ -66,9 +69,15 @@ impl Paths {
     }
 }
 
+#[derive(Clone)]
 pub struct InstallOptions {
     pub servers: Option<String>,
     pub interval_minutes: u32,
+    /// Keep the servers and interval the installed task runs with (the status window's
+    /// Update; see `setup::kept_settings`).
+    pub keep_settings: bool,
+    /// Take over from Windows domain time (see `w32time::may_take_over`).
+    pub replace_domain_time: bool,
 }
 
 /// Arguments after `install`.
@@ -76,31 +85,46 @@ pub fn parse_install_args(args: &[String]) -> Result<InstallOptions, String> {
     let mut opts = InstallOptions {
         servers: None,
         interval_minutes: 15,
+        keep_settings: false,
+        replace_domain_time: false,
     };
+    let mut chosen = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("missing value for {a}"));
         match a.as_str() {
-            "--servers" => opts.servers = Some(val()?.clone()),
+            "--servers" => {
+                opts.servers = Some(val()?.clone());
+                chosen = true;
+            }
+            "--keep-settings" => opts.keep_settings = true,
+            "--replace-domain-time" => opts.replace_domain_time = true,
             "--interval" => {
                 opts.interval_minutes = val()?
                     .parse()
                     .ok()
                     .filter(|m| (1..=1440).contains(m))
-                    .ok_or("--interval must be a whole number of minutes from 1 to 1440")?
+                    .ok_or("--interval must be a whole number of minutes from 1 to 1440")?;
+                chosen = true;
             }
             _ => return Err(format!("unknown install option: {a}")),
         }
     }
+    if opts.keep_settings && chosen {
+        return Err("--keep-settings keeps the installed --servers and --interval: give it alone, or give those".into());
+    }
     if let Some(s) = &opts.servers {
-        if !task_safe_servers(s) {
-            return Err(
-                "--servers may only contain letters, digits and . : = , _ - and spaces".into(),
-            );
-        }
-        crate::parse_args(["--servers".to_string(), s.clone()])?;
+        check_servers(s)?;
     }
     Ok(opts)
+}
+
+/// A `--servers` value fit for the task's arguments and for nts-time itself.
+pub(super) fn check_servers(s: &str) -> Result<(), String> {
+    if !task_safe_servers(s) {
+        return Err("--servers may only contain letters, digits and . : = , _ - and spaces".into());
+    }
+    crate::parse_args(["--servers".to_string(), s.to_string()]).map(|_| ())
 }
 
 /// The `--servers` value ends up inside the SYSTEM task's argument string: only the characters
@@ -239,12 +263,20 @@ pub fn interactive() -> i32 {
     let syncing = exe_present && w32time::sync_is_off().unwrap_or(true) && !task_off;
     if !syncing {
         if os::is_elevated() {
+            // A repair keeps what a task left from before was set up with.
             return in_window(Some(InstallOptions {
                 servers: None,
                 interval_minutes: 15,
+                keep_settings: true,
+                replace_domain_time: false,
             }));
         }
-        return match os::relaunch_elevated(&["install".into(), WINDOW_FLAG.into()], false) {
+        let args = [
+            "install".into(),
+            WINDOW_FLAG.into(),
+            "--keep-settings".into(),
+        ];
+        return match os::relaunch_elevated(&args, false) {
             Ok(_) => 0,
             Err(e) => {
                 gui::message(&format!("Setup did not run: {e}."), true);
@@ -258,19 +290,34 @@ pub fn interactive() -> i32 {
     let installed_version = entry
         .as_ref()
         .and_then(|k| k.get_string("DisplayVersion").ok().flatten());
+    // Installs before IntervalMinutes was recorded: from the task itself, if this window may
+    // read it. Otherwise unknown, and never taken as 15: a task that runs hourly would look
+    // overdue.
+    // A recorded value out of range counts as none, so the task is asked then too.
+    let interval = entry
+        .as_ref()
+        .and_then(|k| k.get_dword(INTERVAL_VALUE).ok().flatten())
+        .filter(|m| (1..=1440).contains(m))
+        .or_else(|| task::installed_settings().ok().flatten().map(|(_, m)| m));
+    let last = paths.as_ref().and_then(|p| last_run(&p.log));
+    let health = Health::of(last.as_ref(), interval.unwrap_or(1440));
+    let every = interval.map_or_else(
+        || "on the schedule chosen at install".to_string(),
+        |m| format!("every {}", minutes(m)),
+    );
     let mut rows = vec![];
-    match paths.as_ref().and_then(|p| last_run(&p.log)) {
+    match &last {
         Some(run) => {
             rows.push(gui::Row {
-                image: if corrected(&run) {
+                image: if health == Health::Keeping {
                     gui::IMG_STATUS_SUCCESS
                 } else {
                     gui::IMG_STATUS_WARNING
                 },
                 label: "Last sync".into(),
-                value: format!("{}: {}", ago(&run), describe_run(&run)),
+                value: format!("{}: {}", ago(run), describe_run(run)),
             });
-            if let Some(servers) = servers_summary(&run) {
+            if let Some(servers) = servers_summary(run) {
                 rows.push(gui::Row {
                     image: gui::IMG_NTS_SERVERS,
                     label: "Time servers".into(),
@@ -281,7 +328,10 @@ pub fn interactive() -> i32 {
         None => rows.push(gui::Row {
             image: gui::IMG_STATUS_INFO,
             label: "Last sync".into(),
-            value: "none recorded yet; the first runs within 15 minutes".into(),
+            value: match interval {
+                Some(m) => format!("none recorded yet; the first runs within {}", minutes(m)),
+                None => "none recorded yet".into(),
+            },
         }),
     }
     rows.push(gui::Row {
@@ -303,14 +353,77 @@ pub fn interactive() -> i32 {
     actions.push(gui::Action::Uninstall);
     gui::run(
         gui::Page::Status {
-            title: "nts-time is keeping this PC's clock accurate".into(),
-            subtitle: "It checks the time with authenticated time servers (NTS) at startup and on a schedule. It can also be uninstalled from Settings > Apps.".into(),
+            title: health.headline().into(),
+            subtitle: format!(
+                "It checks the time with authenticated time servers (NTS) at startup and {every}.{} It can also be uninstalled from Settings > Apps.",
+                match (health, interval) {
+                    (Health::Overdue, Some(_)) => {
+                        " It has not run for longer than that: this PC may have been off or asleep, or the scheduled task is not running."
+                    }
+                    // `Health::of` allowed for the longest interval, a day.
+                    (Health::Overdue, None) => {
+                        " It has not run for over two days: this PC may have been off or asleep, or the scheduled task is not running."
+                    }
+                    _ => "",
+                }
+            ),
             rows,
             actions,
         },
-        paths.map(|p| p.install_log),
+        // The run log the rows come from, its archives and the setup log: runs.jsonl alone
+        // is tens of megabytes of JSON by the end of a month, too much for Notepad.
+        paths.map(|p| p.data_dir),
         None,
     )
+}
+
+/// "1 minute", "15 minutes".
+fn minutes(m: u32) -> String {
+    if m == 1 {
+        "1 minute".into()
+    } else {
+        format!("{m} minutes")
+    }
+}
+
+/// What the status window's headline says, from the last run in the log. Only what that run
+/// shows: a run too long ago, or one that did not correct the clock, does not make it say
+/// the clock is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    /// No run recorded yet.
+    Waiting,
+    /// The last run is older than two intervals (and five minutes for a slow run), or when it
+    /// ran is unknown.
+    Overdue,
+    /// The last run left the clock as it was: no agreement, too far off, or a failure.
+    NotCorrected,
+    Keeping,
+}
+
+impl Health {
+    fn of(last: Option<&serde_json::Value>, interval_minutes: u32) -> Health {
+        let Some(run) = last else {
+            return Health::Waiting;
+        };
+        let due = f64::from(2 * interval_minutes * 60 + 300);
+        if age(run).is_none_or(|a| a > due) {
+            Health::Overdue
+        } else if !corrected(run) {
+            Health::NotCorrected
+        } else {
+            Health::Keeping
+        }
+    }
+
+    fn headline(self) -> &'static str {
+        match self {
+            Health::Waiting => "nts-time is installed; its first check has not run yet",
+            Health::Overdue => "nts-time has not checked the clock recently",
+            Health::NotCorrected => "nts-time's last check did not correct the clock",
+            Health::Keeping => "nts-time is keeping this PC's clock in step with the time servers",
+        }
+    }
 }
 
 /// Test builds only (`cargo build --features fault-injection`): fails the step named in
@@ -329,6 +442,48 @@ pub fn fail_point(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_headline_says_only_what_the_last_run_shows() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let run = |ago: f64, corrected: bool| {
+            serde_json::json!({
+                "started_unix": now - ago,
+                "action_detail": if corrected { serde_json::json!({"kind": "slew"}) } else { serde_json::Value::Null },
+            })
+        };
+        assert_eq!(Health::of(None, 15), Health::Waiting);
+        assert_eq!(Health::of(Some(&run(600.0, true)), 15), Health::Keeping);
+        assert_eq!(
+            Health::of(Some(&run(600.0, false)), 15),
+            Health::NotCorrected
+        );
+        // Two intervals and five minutes: a run missed, then one slow to finish.
+        assert_eq!(Health::of(Some(&run(2_000.0, true)), 15), Health::Keeping);
+        assert_eq!(Health::of(Some(&run(2_200.0, true)), 15), Health::Overdue);
+        assert_eq!(Health::of(Some(&run(2_200.0, true)), 60), Health::Keeping);
+        // Overdue says more than "did not correct": the next run may already have fixed it.
+        assert_eq!(Health::of(Some(&run(86_400.0, false)), 15), Health::Overdue);
+        // When it ran is unknown: not "keeping".
+        assert_eq!(Health::of(Some(&run(-3_600.0, true)), 15), Health::Overdue);
+        assert_eq!(
+            Health::of(
+                Some(&serde_json::json!({"action_detail": {"kind": "slew"}})),
+                15
+            ),
+            Health::Overdue
+        );
+        // Right after a run that stepped the clock forward an hour: kept, not overdue.
+        let stepped = serde_json::json!({
+            "started_unix": now - 3_610.0,
+            "finished_unix": now - 5.0,
+            "action_detail": {"kind": "step"},
+        });
+        assert_eq!(Health::of(Some(&stepped), 15), Health::Keeping);
+    }
+
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -344,6 +499,17 @@ mod tests {
         .unwrap();
         assert_eq!(o.interval_minutes, 30);
         assert_eq!(parse_install_args(&[]).unwrap().interval_minutes, 15);
+        let keep = parse_install_args(&args(&["--keep-settings"])).unwrap();
+        assert!(keep.keep_settings && keep.servers.is_none());
+        assert!(parse_install_args(&args(&["--keep-settings", "--interval", "30"])).is_err());
+        assert!(
+            parse_install_args(&args(&[
+                "--servers",
+                "a.example=one,b.example=two,c.example=three",
+                "--keep-settings"
+            ]))
+            .is_err()
+        );
         for bad in [
             vec!["--interval", "0"],
             vec!["--interval", "1441"],

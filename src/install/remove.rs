@@ -25,9 +25,9 @@ pub(super) fn uninstall(window: Option<gui::Sink>) -> Result<bool, String> {
     }
     println!();
     match &result {
-        Ok(false) => log.say("nts-time is not installed on this PC; nothing was changed."),
-        Ok(true) => {
-            log.say("nts-time is uninstalled. Windows keeps the clock in sync again.");
+        Ok(None) => log.say("nts-time is not installed on this PC; nothing was changed."),
+        Ok(Some(windows_time)) => {
+            log.say(uninstalled(*windows_time));
             if let Ok(p) = Paths::new()
                 && p.data_dir.is_dir()
             {
@@ -45,11 +45,35 @@ pub(super) fn uninstall(window: Option<gui::Sink>) -> Result<bool, String> {
             );
         }
     }
-    result
+    result.map(|done| done.is_some())
 }
 
-/// Returns false when there was nothing to uninstall.
-pub(super) fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
+/// How Windows Time came back at the end of an uninstall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowsTime {
+    /// Running, and it synced the clock.
+    Syncs,
+    /// Running, but `w32tm` could not make it sync just now (offline, say).
+    Started,
+    /// Not running.
+    NotStarted,
+}
+
+/// The last word of an uninstall that went through, by how Windows Time came back.
+fn uninstalled(windows_time: WindowsTime) -> &'static str {
+    match windows_time {
+        WindowsTime::Syncs => "nts-time is uninstalled. Windows keeps the clock in sync again.",
+        WindowsTime::Started => {
+            "nts-time is uninstalled and Windows Time is running again with its own settings, but it has not synced the clock yet (see above). Once the problem is fixed, run w32tm /resync as an administrator."
+        }
+        WindowsTime::NotStarted => {
+            "nts-time is uninstalled and Windows' time settings are back, but Windows Time did not start, so nothing keeps the clock in sync yet. Start the Windows Time service, or restart the PC."
+        }
+    }
+}
+
+/// `None` when there was nothing to uninstall; otherwise how Windows Time came back.
+pub(super) fn uninstall_steps(log: &mut Log) -> Result<Option<WindowsTime>, String> {
     let p = Paths::new()?;
     let checker = Checker::default();
 
@@ -66,7 +90,7 @@ pub(super) fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
     // An uninstall that already finished, run again (from the download, say), or one on a PC
     // where nts-time never ran: nothing of nts-time is left to undo.
     if backup.is_none() && !had_task && !had_entry && !p.exe.exists() {
-        return Ok(false);
+        return Ok(None);
     }
     // Logging is optional here: an untrusted install.log is skipped, never written through.
     if p.data_dir.is_dir() && checker.assert_trusted_item(&p.install_log, false).is_ok() {
@@ -126,13 +150,23 @@ pub(super) fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
     // The settings are back; a service that will not start now (for example because the
     // backup says it was disabled) is reported, not treated as a failed uninstall.
     log.begin("Restarting Windows Time and syncing the clock");
-    match w32time::restart_and_resync() {
-        Ok(transcript) => {
-            log.detail(&transcript);
-            log.end("done")
+    let windows_time = match w32time::restart() {
+        Err(e) => {
+            log.warn(&format!("did not start ({e}); the settings are restored"));
+            WindowsTime::NotStarted
         }
-        Err(e) => log.warn(&format!("not done ({e}); the settings are restored")),
-    }
+        Ok(()) => match w32time::resync() {
+            Ok(transcript) => {
+                log.detail(&transcript);
+                log.end("done");
+                WindowsTime::Syncs
+            }
+            Err(e) => {
+                log.warn(&format!("started, but did not sync ({e})"));
+                WindowsTime::Started
+            }
+        },
+    };
 
     // The program last, and only the program, never the directory tree: anything else in
     // there (such as --slew-test results) is not ours to delete. A file that cannot be removed
@@ -145,7 +179,7 @@ pub(super) fn uninstall_steps(log: &mut Log) -> Result<bool, String> {
             p.bin_dir.display()
         )),
     }
-    Ok(true)
+    Ok(Some(windows_time))
 }
 
 /// After Windows' time settings could not be written back: if nts-time was the time source,
@@ -219,5 +253,24 @@ pub(super) fn remove_program(p: &Paths, log: &mut Log) -> Result<String, String>
     } else {
         std::fs::remove_dir(&p.bin_dir).map_err(|e| format!("{}: {e}", p.bin_dir.display()))?;
         Ok("done".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_word_says_whether_windows_syncs_the_clock_again() {
+        assert!(uninstalled(WindowsTime::Syncs).contains("Windows keeps the clock in sync again"));
+        // Codex's case: W32Time did not restart, so it must not say Windows syncs again.
+        let not_started = uninstalled(WindowsTime::NotStarted);
+        assert!(!not_started.contains("keeps the clock in sync again"));
+        assert!(not_started.contains("did not start"));
+        // Started, but w32tm /resync failed (offline): it did start, so not that either.
+        let started = uninstalled(WindowsTime::Started);
+        assert!(!started.contains("keeps the clock in sync again"));
+        assert!(!started.contains("did not start"));
+        assert!(started.contains("running again"));
     }
 }

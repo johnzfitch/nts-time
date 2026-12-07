@@ -260,7 +260,7 @@ impl Descriptor {
         unsafe { describe(self.0) }
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0,
@@ -578,8 +578,7 @@ impl Checker {
     }
 }
 
-/// Security of an existing item, for the tests' read-back checks.
-#[cfg(test)]
+/// Security of an existing item (`None`: there is none), read without following a link.
 pub fn security_of(path: &Path) -> Result<Option<SecurityInfo>, String> {
     Ok(open_item(path)?.map(|i| i.security))
 }

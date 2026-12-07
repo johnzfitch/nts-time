@@ -13,6 +13,7 @@ pub(crate) const DEFAULT_SERVERS: &[(&str, &str)] = &[
     ("nts.meta.com", "meta"),
     ("ntp1.wiktel.com", "wiktel"),
     ("time1.mbix.ca", "mbix"),
+    ("time.internetuniverse.org", "internetuniverse"),
 ];
 
 pub(crate) struct Config {
@@ -33,6 +34,7 @@ pub(crate) fn usage() -> ! {
          \x20               [--min-agree N] [--max-offset SECS] [--step-threshold SECS]\n\
          \x20               [--max-slew-ppm PPM] [--log FILE.jsonl]\n\
          \x20      nts-time install [--servers host=group,...] [--interval MINUTES]\n\
+         \x20                        [--keep-settings] [--replace-domain-time]\n\
          \x20      nts-time uninstall\n\
          Without --apply nothing on the clock is changed."
     );
@@ -77,6 +79,13 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Confi
             "--log" => c.log = Some(val()?),
             _ => return Err(format!("unknown or combined diagnostic option: {a}")),
         }
+    }
+    if let Some(log) = &c.log
+        && crate::runlog::looks_like_archive(std::path::Path::new(log))
+    {
+        return Err(format!(
+            "--log {log}: a name ending in -YYYY-MM.jsonl is how a closed-off month of another log is named, and that log's rotation would zip it away; choose another name"
+        ));
     }
     if !(1..=8).contains(&c.samples) {
         return Err("--samples must be between 1 and 8".into());
