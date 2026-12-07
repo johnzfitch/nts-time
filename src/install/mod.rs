@@ -293,16 +293,17 @@ pub fn interactive() -> i32 {
     // Installs before IntervalMinutes was recorded: from the task itself, if this window may
     // read it. Otherwise unknown, and never taken as 15: a task that runs hourly would look
     // overdue.
+    // A recorded value out of range counts as none, so the task is asked then too.
     let interval = entry
         .as_ref()
         .and_then(|k| k.get_dword(INTERVAL_VALUE).ok().flatten())
-        .or_else(|| task::installed_settings().ok().flatten().map(|(_, m)| m))
-        .filter(|m| (1..=1440).contains(m));
+        .filter(|m| (1..=1440).contains(m))
+        .or_else(|| task::installed_settings().ok().flatten().map(|(_, m)| m));
     let last = paths.as_ref().and_then(|p| last_run(&p.log));
     let health = Health::of(last.as_ref(), interval.unwrap_or(1440));
     let every = interval.map_or_else(
         || "on the schedule chosen at install".to_string(),
-        |m| format!("every {m} minutes"),
+        |m| format!("every {}", minutes(m)),
     );
     let mut rows = vec![];
     match &last {
@@ -328,7 +329,7 @@ pub fn interactive() -> i32 {
             image: gui::IMG_STATUS_INFO,
             label: "Last sync".into(),
             value: match interval {
-                Some(m) => format!("none recorded yet; the first runs within {m} minutes"),
+                Some(m) => format!("none recorded yet; the first runs within {}", minutes(m)),
                 None => "none recorded yet".into(),
             },
         }),
@@ -355,10 +356,15 @@ pub fn interactive() -> i32 {
             title: health.headline().into(),
             subtitle: format!(
                 "It checks the time with authenticated time servers (NTS) at startup and {every}.{} It can also be uninstalled from Settings > Apps.",
-                if health == Health::Overdue {
-                    " It has not run for longer than that: this PC may have been off or asleep, or the scheduled task is not running."
-                } else {
-                    ""
+                match (health, interval) {
+                    (Health::Overdue, Some(_)) => {
+                        " It has not run for longer than that: this PC may have been off or asleep, or the scheduled task is not running."
+                    }
+                    // `Health::of` allowed for the longest interval, a day.
+                    (Health::Overdue, None) => {
+                        " It has not run for over two days: this PC may have been off or asleep, or the scheduled task is not running."
+                    }
+                    _ => "",
                 }
             ),
             rows,
@@ -369,6 +375,15 @@ pub fn interactive() -> i32 {
         paths.map(|p| p.data_dir),
         None,
     )
+}
+
+/// "1 minute", "15 minutes".
+fn minutes(m: u32) -> String {
+    if m == 1 {
+        "1 minute".into()
+    } else {
+        format!("{m} minutes")
+    }
 }
 
 /// What the status window's headline says, from the last run in the log. Only what that run
