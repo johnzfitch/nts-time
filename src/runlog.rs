@@ -58,17 +58,38 @@ fn lock_sddl(log_dir: &Path, data_dir: Option<&Path>) -> Option<&'static str> {
 /// zipping and lose the line. The lock is a file beside the log, `<log>.lock`, held open
 /// with no sharing (see `clocklock::hold`).
 pub(crate) fn lock(path: &Path, wait: Duration) -> Result<LogLock, String> {
-    use crate::clocklock::{Acquired, hold};
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let lock_path = with_suffix(path, ".lock");
     let data_dir = crate::install::Paths::new().ok().map(|p| p.data_dir);
+    lock_with(path, wait, data_dir.as_deref())
+}
+
+/// `lock`, with nts-time's data folder given.
+fn lock_with(path: &Path, wait: Duration, data_dir: Option<&Path>) -> Result<LogLock, String> {
+    use crate::clocklock::{Acquired, hold};
+    let lock_path = with_suffix(path, ".lock");
     let log_dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    match hold(&lock_path, wait, lock_sddl(log_dir, data_dir.as_deref())) {
+    let sddl = lock_sddl(log_dir, data_dir);
+    if sddl.is_some() {
+        // nts-time's data folder: never made here (only setup and a run about to change the
+        // clock make it, with its own permissions; anything else would leave one the user
+        // owns, which setup refuses), and written only once trusted, as the clock lock does
+        // it: a folder or junction someone else put there is never written through.
+        if std::fs::symlink_metadata(log_dir).is_err() {
+            return Err(format!(
+                "cannot lock log {}: nts-time's data folder {} is not there",
+                path.display(),
+                log_dir.display()
+            ));
+        }
+        crate::install::acl::Checker::default()
+            .assert_trusted_item(log_dir, true)
+            .map_err(|e| format!("not writing log {}: {e}", path.display()))?;
+    } else if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match hold(&lock_path, wait, sddl) {
         Ok(Acquired::Held(held)) => Ok(LogLock(held)),
         Ok(Acquired::Busy) => Err(format!(
             "another nts-time run kept {} busy for {} s; this run's line was not written",
@@ -648,6 +669,35 @@ mod tests {
         assert_eq!(prepare(&log, at(DEC_1 + 120)), None);
         assert!(!other.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_in_the_data_folder_is_written_only_in_a_trusted_folder_that_is_there() {
+        let root = scratch("data-folder");
+        let data = root.join("nts-time");
+        // Missing: not made here, so an unelevated run cannot plant one the user owns.
+        let error = lock_with(&data.join("runs.jsonl"), Duration::ZERO, Some(&data))
+            .err()
+            .expect("locked a log in a missing data folder");
+        assert!(error.contains("is not there"), "{error}");
+        assert!(!data.exists());
+        // A junction someone put there: never written through.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&data)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let error = lock_with(&data.join("runs.jsonl"), Duration::ZERO, Some(&data))
+            .err()
+            .expect("locked a log through a junction");
+        assert!(error.contains("not writing log"), "{error}");
+        assert_eq!(names(&elsewhere), Vec::<String>::new());
+        std::fs::remove_dir(&data).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
