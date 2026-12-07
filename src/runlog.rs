@@ -42,10 +42,13 @@ const LOCK_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// The permissions a log's lock is made with, by where the log is, never by who happens to
 /// make it first: in the data folder (`data_dir`), [`LOCK_SDDL`]; anywhere else, the
 /// folder's own (`None`, inherited), so whoever may write that log may lock it, elevated or
-/// not, and who that is stays the folder owner's choice.
+/// not, and who that is stays the folder owner's choice. The data folder however it is
+/// spelled (`C:\PROGRA~3\nts-time`, a junction to it): by identity once it exists, by path
+/// before.
 fn lock_sddl(log_dir: &Path, data_dir: Option<&Path>) -> Option<&'static str> {
+    use crate::install::os::{same_file, same_path};
     data_dir
-        .is_some_and(|d| crate::install::os::same_path(log_dir, d))
+        .is_some_and(|d| same_path(log_dir, d) || same_file(log_dir, d))
         .then_some(LOCK_SDDL)
 }
 
@@ -672,6 +675,24 @@ mod tests {
         );
         assert_eq!(lock_sddl(&dir, Some(data)), None);
         assert_eq!(lock_sddl(&dir, None), None);
+        // The data folder spelled some other way is still it (taking `dir` as the data
+        // folder): with a \\?\ prefix, or through a junction to it.
+        let verbatim = PathBuf::from(format!(
+            r"\\?\{}",
+            std::path::absolute(&dir).unwrap().display()
+        ));
+        assert_eq!(lock_sddl(&verbatim, Some(&dir)), Some(LOCK_SDDL));
+        let junction = scratch("lock-junction").join("to-data");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(lock_sddl(&junction, Some(&dir)), Some(LOCK_SDDL));
+        assert_eq!(lock_sddl(junction.parent().unwrap(), Some(&dir)), None);
+        std::fs::remove_dir(&junction).unwrap();
         drop(first);
         let again = lock(&log, Duration::ZERO).unwrap();
         // Rotation never takes the lock file for a log or an archive.
