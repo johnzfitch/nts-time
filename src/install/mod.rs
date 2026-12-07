@@ -290,13 +290,20 @@ pub fn interactive() -> i32 {
     let installed_version = entry
         .as_ref()
         .and_then(|k| k.get_string("DisplayVersion").ok().flatten());
+    // Installs before IntervalMinutes was recorded: from the task itself, if this window may
+    // read it. Otherwise unknown, and never taken as 15: a task that runs hourly would look
+    // overdue.
     let interval = entry
         .as_ref()
         .and_then(|k| k.get_dword(INTERVAL_VALUE).ok().flatten())
-        .filter(|m| (1..=1440).contains(m))
-        .unwrap_or(15);
+        .or_else(|| task::installed_settings().ok().flatten().map(|(_, m)| m))
+        .filter(|m| (1..=1440).contains(m));
     let last = paths.as_ref().and_then(|p| last_run(&p.log));
-    let health = Health::of(last.as_ref(), interval);
+    let health = Health::of(last.as_ref(), interval.unwrap_or(1440));
+    let every = interval.map_or_else(
+        || "on the schedule chosen at install".to_string(),
+        |m| format!("every {m} minutes"),
+    );
     let mut rows = vec![];
     match &last {
         Some(run) => {
@@ -320,7 +327,10 @@ pub fn interactive() -> i32 {
         None => rows.push(gui::Row {
             image: gui::IMG_STATUS_INFO,
             label: "Last sync".into(),
-            value: format!("none recorded yet; the first runs within {interval} minutes"),
+            value: match interval {
+                Some(m) => format!("none recorded yet; the first runs within {m} minutes"),
+                None => "none recorded yet".into(),
+            },
         }),
     }
     rows.push(gui::Row {
@@ -344,7 +354,7 @@ pub fn interactive() -> i32 {
         gui::Page::Status {
             title: health.headline().into(),
             subtitle: format!(
-                "It checks the time with authenticated time servers (NTS) at startup and every {interval} minutes.{} It can also be uninstalled from Settings > Apps.",
+                "It checks the time with authenticated time servers (NTS) at startup and {every}.{} It can also be uninstalled from Settings > Apps.",
                 if health == Health::Overdue {
                     " It has not run for longer than that: this PC may have been off or asleep, or the scheduled task is not running."
                 } else {
