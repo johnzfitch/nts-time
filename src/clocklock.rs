@@ -45,8 +45,8 @@ impl Drop for ClockLock {
 pub(crate) enum Acquired {
     // Never read: held for its Drop.
     Held(#[allow(dead_code)] ClockLock),
-    /// There is no data folder to hold the lock in (`acquire` only; see
-    /// [`acquire_for_clock_change`]).
+    /// There is no data folder to hold the lock in (`acquire` and [`acquire_if_installed`];
+    /// [`acquire_for_clock_change`] makes it instead).
     NotInstalled,
     /// Another run held it for all of the wait.
     Busy,
@@ -152,7 +152,13 @@ fn acquire_in_data_folder(wait: Duration, create: bool) -> Result<Acquired, Stri
         .map_err(|e| format!("cannot find nts-time's data folder for {FILE_NAME}: {e}"))?;
     let dir = &paths.data_dir;
     let checker = crate::install::acl::Checker::default();
-    if !dir.exists() {
+    // Missing means nothing at all there: a link (a junction to nowhere, say) is something,
+    // and is checked, and refused, below.
+    let missing = matches!(
+        std::fs::symlink_metadata(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if missing {
         if !create {
             return Ok(Acquired::NotInstalled);
         }
