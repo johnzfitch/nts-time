@@ -52,6 +52,19 @@ impl<'a> Interval<'a> {
 
 /// Marzullo-style intersection of [offset - λ, offset + λ] intervals,
 /// λ = delay/2 + root_delay/2 + root_dispersion + 2 ms floor for local jitter.
+impl Selection {
+    /// For a run that asked no server (see the run's action for why).
+    pub(crate) fn not_run() -> Selection {
+        Selection {
+            truechimers: vec![],
+            groups_agreeing: 0,
+            offset: None,
+            interval: None,
+            reason: "no servers asked: the run stopped before that".into(),
+        }
+    }
+}
+
 pub(crate) fn select(results: &[ServerResult], min_agree: usize) -> Selection {
     // A server that answered with an unusable interval still counts as a responder that
     // agrees with nobody, so it can only make a majority harder to reach.

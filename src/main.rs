@@ -159,10 +159,19 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
     // Held until the run is logged: from before `prepare`, which would cancel another run's
     // slew, through the measurement, which another run's slew would spoil. (The log has its
     // own lock, `runlog::lock`, taken after this one: always in that order.)
+    // A run stopped here still leaves its line, with the reason: nobody sees a SYSTEM
+    // task's console (see `log_run`).
     let _lock = if cfg.apply {
-        match clocklock::acquire_for_clock_change(clocklock::WAIT)? {
-            clocklock::Acquired::Busy => return Ok(skipped(cfg, started)),
-            held => Some(held),
+        match clocklock::acquire_for_clock_change(clocklock::WAIT) {
+            Ok(clocklock::Acquired::Busy) => {
+                eprintln!("warning: {BUSY}; this run was skipped");
+                return Ok(not_run(cfg, started, format!("skipped: {BUSY}"), EXIT_BUSY));
+            }
+            Ok(held) => Some(held),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return Ok(not_run(cfg, started, format!("failed: {e}"), 1));
+            }
         }
     } else {
         None
@@ -170,7 +179,10 @@ fn run_once(cfg: &Config, progress: &mut dyn FnMut(usize, usize)) -> Result<(Run
 
     if cfg.apply {
         // Undo any slew a previous run left behind if it was killed mid-correction.
-        clock::prepare()?;
+        if let Err(e) = clock::prepare() {
+            eprintln!("error: {e}");
+            return Ok(not_run(cfg, started, format!("failed: {e}"), 1));
+        }
     }
 
     let rt = nts::own_runtime();
@@ -292,21 +304,22 @@ fn unix_now() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The record of a run that did not start because another held the clock.
-fn skipped(cfg: &Config, started: f64) -> (Run, i32) {
+/// The record of a run that stopped before asking any server (another held the clock, or
+/// the clock lock could not be had): `action` says why. No servers, so no selection either:
+/// its reason says the run did not get that far, not that servers disagreed.
+fn not_run(cfg: &Config, started: f64, action: String, code: i32) -> (Run, i32) {
     let run = Run {
         version: env!("CARGO_PKG_VERSION"),
         started_unix: started,
         finished_unix: unix_now(),
         apply: cfg.apply,
         servers: vec![],
-        selection: select(&[], cfg.min_agree),
-        action: format!("skipped: {BUSY}"),
+        selection: Selection::not_run(),
+        action,
         action_detail: None,
         log_rotation: None,
     };
-    eprintln!("warning: {BUSY}; this run was skipped");
-    let code = log_run(cfg, &run, EXIT_BUSY, None);
+    let code = log_run(cfg, &run, code, None);
     (run, code)
 }
 
